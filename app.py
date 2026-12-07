@@ -15,6 +15,7 @@ import cloudinary.utils
 import requests as req_lib
 import base64
 import time
+import mimetypes
 import threading
 import shutil
 import subprocess
@@ -6315,6 +6316,64 @@ def download_contractor_document(cid, did):
     log_action(u['id'], 'viewed_contractor_document' if inline else 'downloaded_contractor_document', 'contractor', cid, f"doc_type={doc['doc_type']}")
     return jsonify({'url': url})
 
+@app.route('/api/contractors/<int:cid>/documents/<int:did>/file', methods=['GET'])
+def serve_contractor_document(cid, did):
+    """Streams a contractor document through BloomBooks instead of handing out
+    a Cloudinary link. Every stored document is a 'private' Cloudinary asset,
+    which Cloudinary will only hand over as a nameless download — so viewing
+    in the browser was impossible and downloads came without a .pdf extension.
+    Fetching it here lets us set the real file type, a proper filename, and
+    inline (view) vs attachment (download). Same access rules and audit log."""
+    u, err = require_contractor_access()
+    if err:
+        return err
+    inline = request.args.get('inline') == '1'
+    conn = get_db()
+    doc = conn.execute('''SELECT d.*, c.name AS contractor_name FROM bb_contractor_documents d
+                          JOIN bb_contractors c ON c.id = d.contractor_id
+                          WHERE d.id=%s AND d.contractor_id=%s''', (did, cid)).fetchone()
+    conn.close()
+    if not doc:
+        return _doc_error_page('That document wasn’t found.', 404)
+    doc = dict(doc)
+    try:
+        if (doc.get('access_type') or 'private') == 'authenticated':
+            url = signed_doc_url(doc['cloud_public_id'], doc['resource_type'], doc['format'],
+                                 access_type='authenticated', version=doc['cloud_version'], inline=True)
+        else:
+            url = cloudinary.utils.private_download_url(
+                doc['cloud_public_id'], doc['format'] or 'pdf',
+                resource_type=doc['resource_type'] or 'raw', type='private',
+                attachment=False, expires_at=int(time.time()) + 300)
+        r = req_lib.get(url, timeout=30)
+        if r.status_code != 200:
+            app.logger.warning(f'Contractor doc {did}: Cloudinary returned {r.status_code}')
+            return _doc_error_page('Couldn’t get the file from storage right now. Try again in a moment.', 502)
+        data = r.content
+    except Exception as e:
+        app.logger.warning(f'Contractor doc {did} fetch failed: {e}')
+        return _doc_error_page('Couldn’t get the file from storage right now. Try again in a moment.', 502)
+
+    # Work out the real file type: trust the bytes first, then what Cloudinary recorded
+    if data[:5] == b'%PDF-':
+        ext, mime = 'pdf', 'application/pdf'
+    else:
+        ext = (doc.get('format') or os.path.splitext(doc.get('filename') or '')[1].lstrip('.') or 'bin').lower()
+        mime = mimetypes.types_map.get('.' + ext, 'application/octet-stream')
+    name = build_download_filename(doc['contractor_name'], doc['doc_type'], doc['filename']) + '.' + ext
+    log_action(u['id'], 'viewed_contractor_document' if inline else 'downloaded_contractor_document',
+               'contractor', cid, f"doc_type={doc['doc_type']}")
+    resp = send_file(io.BytesIO(data), mimetype=mime, as_attachment=not inline, download_name=name)
+    resp.headers['Cache-Control'] = 'no-store, private'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    return resp
+
+def _doc_error_page(msg, status):
+    """Errors for the view/download tab are read by a person, not by our JS."""
+    html = ('<!DOCTYPE html><html><body style="font-family:-apple-system,sans-serif;padding:40px;color:#333">'
+            f'<h3 style="margin:0 0 8px">Document unavailable</h3><p>{msg}</p></body></html>')
+    return html, status, {'Content-Type': 'text/html; charset=utf-8'}
+
 @app.route('/api/contractors/<int:cid>/documents/<int:did>', methods=['DELETE'])
 def delete_contractor_document(cid, did):
     u, err = require_contractor_access()
@@ -6858,11 +6917,12 @@ def submit_signing_request(token):
                  encrypt_value(account), last4(account)))
 
             display_fields = dict(fields)
-            # Routing numbers identify a bank/branch, not the person, so showing it in full on the
-            # retained PDF is normal practice. The account number is masked — the full number lives
-            # only in the encrypted bb_contractor_bank_accounts row used for actually paying them.
+            # The signed authorization is the record of what the contractor gave us, so it shows the
+            # full routing and account numbers — same treatment as the full TIN on a W-9. The PDF is a
+            # private Cloudinary asset, only openable by contractor-access roles through BloomBooks,
+            # and every view/download is written to the audit log.
             display_fields['routing_number_display'] = routing
-            display_fields['account_number_display'] = f"{'*' * 6}{last4(account)}"
+            display_fields['account_number_display'] = account
             pdf_bytes = build_bank_auth_pdf(display_fields, signer_name, ip, ua, ts, ts, token)
             doc_type_stored = 'bank_auth'
         else:
