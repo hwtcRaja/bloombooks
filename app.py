@@ -6463,6 +6463,95 @@ def delete_contractor_bank_account(cid, bid):
 
 # ── Payments ─────────────────────────────────────────────────────────────────
 
+# ── Instructor pay per class/lesson (kept in step with RoleCall) ──────────
+# RoleCall's payroll report uses the same rules (instructor_pay_for_event in
+# RoleCall's app.py). If you change one, change the other.
+#   hourly     rate x the class's own length (else the program's meeting time)
+#   per_class  rate, once
+#   percent    rate % of what the students paid for this class/lesson
+# Students the instructor brought in themselves (RoleCall's
+# program_own_students) are paid at the program's own_student_rate instead.
+def _rc_own_student_keys(conn, program_id):
+    try:
+        rows = conn.execute('SELECT student_key FROM program_own_students WHERE program_id=%s', (program_id,)).fetchall()
+        return {r['student_key'] for r in rows}
+    except Exception:
+        try: conn.rollback()
+        except Exception: pass
+        return set()   # RoleCall hasn't created the table yet
+
+
+def _rc_reg_student_key(r):
+    if r.get('youth_id'):
+        return 'y:' + str(r['youth_id'])
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip().lower()
+    if r.get('registration_form_type') == 'adult' and not nm:
+        nm = (r.get('guardian_name') or '').strip().lower()
+    return 'n:' + (r.get('guardian_email') or '').strip().lower() + '|' + ' '.join(nm.split())
+
+
+def _rc_reg_student_name(r):
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip()
+    return nm or (r.get('guardian_name') or '').strip() or 'Student'
+
+
+def _rc_reg_net_cents(r):
+    if r.get('is_comped'):
+        return 0
+    paid = r.get('amount_paid_cents')
+    if paid is None:
+        paid = r.get('amount_paid') or 0
+    return max(0, int(paid or 0) + int(r.get('gift_cert_cents') or 0) - int(r.get('refund_amount_cents') or 0))
+
+
+def _rc_instructor_pay_for_event(conn, prog, ev, own_keys, cache):
+    import json as _j
+    rate_type = prog.get('pay_rate_type') or 'hourly'
+    rate = float(prog.get('pay_rate_amount') or 0)
+    own_rate = prog.get('own_student_rate')
+    own_rate = float(own_rate) if own_rate not in (None, '') else None
+    hours = _pc_hours_between(ev.get('start_time') or '', ev.get('end_time') or '') \
+        or _pc_hours_between(prog.get('meeting_start_time') or '', prog.get('meeting_end_time') or '')
+    if 'regs' not in cache:
+        try:
+            cache['regs'] = [dict(r) for r in conn.execute("""SELECT * FROM program_registrations WHERE program_id=%s
+                AND status NOT IN ('cancelled','waitlisted','pending_payment')""", (prog['id'],)).fetchall()]
+        except Exception:
+            try: conn.rollback()
+            except Exception: pass
+            cache['regs'] = []
+        row = conn.execute("""SELECT COUNT(*) AS n FROM events WHERE program_id=%s
+            AND COALESCE(status,'active') != 'cancelled'""", (prog['id'],)).fetchone()
+        cache['n_events'] = (row or {}).get('n') or 1
+    students = []
+    sid = ev.get('linked_session_id')
+    for r in cache['regs']:
+        try:
+            sids = _j.loads(r.get('session_ids') or '[]') or []
+        except Exception:
+            sids = []
+        if sid:
+            if sid not in sids:
+                continue
+            share = _rc_reg_net_cents(r) / max(1, len(sids))
+        else:
+            if sids:
+                continue
+            share = _rc_reg_net_cents(r) / max(1, int(cache['n_events']))
+        students.append((_rc_reg_student_name(r), _rc_reg_student_key(r) in own_keys, share))
+    revenue = sum(x[2] for x in students)
+    own_any = bool(sid) and any(x[1] for x in students)
+    if rate_type == 'percent':
+        amount = sum(x[2] * ((own_rate if (x[1] and own_rate is not None) else rate) / 100.0) for x in students) / 100.0
+        used = own_rate if (own_any and own_rate is not None and all(x[1] for x in students)) else rate
+    else:
+        used = own_rate if (own_any and own_rate is not None) else rate
+        amount = used if rate_type == 'per_class' else used * hours
+    return {'amount': round(amount, 2), 'rate_type': rate_type, 'rate': used, 'hours': round(hours, 2),
+            'revenue_cents': int(round(revenue)), 'own_student': any(x[1] for x in students) and own_rate is not None,
+            'students': [x[0] for x in students]}
+
+
 @app.route('/api/contractors/<int:cid>/payable-events', methods=['GET'])
 def get_contractor_payable_events(cid):
     """Pulls the RoleCall volunteer linked to this contractor and shows their
@@ -6485,10 +6574,19 @@ def get_contractor_payable_events(cid):
     if not vol:
         conn.close()
         return jsonify({'linked': False, 'programs': []})
-    programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount,
-        meeting_start_time, meeting_end_time FROM youth_programs
-        WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
-        (vol['id'],)).fetchall()
+    try:
+        programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount, own_student_rate,
+            meeting_start_time, meeting_end_time FROM youth_programs
+            WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
+            (vol['id'],)).fetchall()
+    except Exception:
+        # RoleCall hasn't added own_student_rate yet
+        try: conn.rollback()
+        except Exception: pass
+        programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount, NULL AS own_student_rate,
+            meeting_start_time, meeting_end_time FROM youth_programs
+            WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
+            (vol['id'],)).fetchall()
     already_linked_ids = set()
     if exclude_payment_id:
         rows = conn.execute('SELECT rolecall_event_id FROM bb_contractor_payment_events WHERE payment_id=%s',
@@ -6503,8 +6601,10 @@ def get_contractor_payable_events(cid):
             suggested_per_session = pay_rate_amount
         else:
             suggested_per_session = round(pay_rate_amount * session_hours, 2)
-        events = conn.execute('''SELECT id, name, event_date FROM events
+        events = conn.execute('''SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
             WHERE program_id=%s ORDER BY event_date''', (p['id'],)).fetchall()
+        own_keys = _rc_own_student_keys(conn, p['id'])
+        pay_cache = {}
         events = [dict(e) for e in events]
         # Registered class sessions don't always get a real `events` row —
         # RoleCall only creates one when someone confirms it for hour-logging/
@@ -6515,7 +6615,7 @@ def get_contractor_payable_events(cid):
         # a real event exists and hours get logged against it (see below);
         # hours can only ever be logged against a real events.id, never a
         # program_sessions.id directly.
-        sessions = conn.execute('''SELECT ps.id, ps.name, ps.start_date FROM program_sessions ps
+        sessions = conn.execute('''SELECT ps.id, ps.name, ps.start_date, ps.start_time, ps.end_time FROM program_sessions ps
             WHERE ps.program_id=%s AND ps.start_date IS NOT NULL AND ps.start_date != ''
             AND EXISTS (SELECT 1 FROM program_registrations pr
                 WHERE pr.program_id=ps.program_id
@@ -6524,7 +6624,8 @@ def get_contractor_payable_events(cid):
             AND NOT EXISTS (SELECT 1 FROM events e3 WHERE e3.linked_session_id=ps.id)
             ORDER BY ps.start_date''', (p['id'],)).fetchall()
         for s in sessions:
-            events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True})
+            events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True,
+                           'start_time': s.get('start_time'), 'end_time': s.get('end_time'), 'linked_session_id': s['id']})
         events.sort(key=lambda e: e['event_date'] or '')
         event_list = []
         for e in events:
@@ -6550,10 +6651,18 @@ def get_contractor_payable_events(cid):
                 params.append(exclude_payment_id)
             paid_q += ' LIMIT 1'
             paid_row = conn.execute(paid_q, tuple(params)).fetchone()
+            # Same per-class/lesson math RoleCall's payroll report uses: the
+            # class's own length, percentage splits of what students paid, and
+            # the instructor's-own-student rate.
+            pay = _rc_instructor_pay_for_event(conn, p, e, own_keys, pay_cache)
             event_list.append({
                 'id': e['id'], 'name': e['name'], 'event_date': e['event_date'],
-                'session_hours': round(session_hours, 2),
-                'suggested_amount': suggested_per_session,
+                'session_hours': pay['hours'],
+                'suggested_amount': pay['amount'],
+                'rate_used': pay['rate'],
+                'revenue': round(pay['revenue_cents'] / 100.0, 2),
+                'own_student': pay['own_student'],
+                'students': ', '.join(pay['students'][:3]) + ('…' if len(pay['students']) > 3 else ''),
                 'already_paid': bool(paid_row),
                 'has_logged_hours': has_logged_hours,
                 'logged_hours': round(logged_hours, 2),
@@ -6565,6 +6674,7 @@ def get_contractor_payable_events(cid):
             'expected_pay': float(p['instructor_expected_pay'] or 0),
             'pay_rate_type': pay_rate_type,
             'pay_rate_amount': pay_rate_amount,
+            'own_student_rate': (float(p['own_student_rate']) if p.get('own_student_rate') is not None else None),
             'session_hours': round(session_hours, 2),
             'suggested_per_session': suggested_per_session,
             'events': event_list,
