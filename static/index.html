@@ -6990,6 +6990,19 @@ async function showAddPaymentModal() {
   showModal(html);
 }
 
+// How a program pays its instructor (matches RoleCall's payroll report)
+function pmRateLabel(p) {
+  const own = p.own_student_rate != null;
+  if (p.pay_rate_type === 'percent') return `${p.pay_rate_amount}% of what students paid${own ? ` \u00b7 own students ${p.own_student_rate}%` : ''}`;
+  if (p.pay_rate_type === 'per_class') return `${fmtMoney(p.pay_rate_amount)}/class${own ? ` \u00b7 own students ${fmtMoney(p.own_student_rate)}` : ''}`;
+  return `${fmtMoney(p.pay_rate_amount)}/hr${own ? ` \u00b7 own students ${fmtMoney(p.own_student_rate)}/hr` : ''} \u00b7 each class's own length`;
+}
+function pmEventBasis(p, e) {
+  if (p.pay_rate_type === 'percent') return `${e.rate_used}% of ${fmtMoney(e.revenue || 0)} paid`;
+  if (p.pay_rate_type === 'per_class') return `${fmtMoney(e.rate_used)} per class`;
+  return `${e.session_hours}h \u00d7 ${fmtMoney(e.rate_used)}/hr`;
+}
+
 function renderPayableEventsPicker(payable) {
   if (!payable.linked) {
     return `<div class="form-group" style="margin-top:8px"><div class="td-muted" style="font-size:13px">Not linked to a RoleCall instructor — link this contractor to a volunteer in RoleCall to pay against specific classes.</div></div>`;
@@ -7014,18 +7027,18 @@ function renderPayableEventsPicker(payable) {
         <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
             <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-            <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session`}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
+            <span class="td-muted" style="font-size:12px">${pmRateLabel(p)}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
           </div>
           ${p.events.map(e => {
             const locked = e.already_paid || !e.has_logged_hours;
             return `
             <label style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;${locked ? 'opacity:0.55' : 'cursor:pointer'}">
               <input type="checkbox" class="pm-event-cb" data-event-id="${e.id}" data-suggested-amount="${e.suggested_amount}" ${locked ? 'disabled' : ''} onchange="updateSuggestedPaymentTotal()">
-              <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}</span>
+              <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}${e.students ? ' <span class="td-muted" style="font-size:11.5px">· ' + escHtmlBB(e.students) + '</span>' : ''}${e.own_student ? ' <span style="font-size:10.5px;font-weight:700;color:#7c3aed;background:#f3e8ff;border-radius:999px;padding:1px 7px">own student</span>' : ''}</span>
               ${e.already_paid
                 ? '<span class="td-muted" style="font-size:11px">Paid</span>'
                 : (e.has_logged_hours
-                    ? `<span class="td-muted" style="font-size:11px">${fmtMoney(e.suggested_amount)}</span>`
+                    ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(pmEventBasis(p, e))}">${fmtMoney(e.suggested_amount)}</span>`
                     : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
             </label>`;
           }).join('')}
@@ -7079,18 +7092,18 @@ function renderEditableEventsPicker(payable) {
     <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
         <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-        <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session`}</span>
+        <span class="td-muted" style="font-size:12px">${pmRateLabel(p)}</span>
       </div>
       ${p.events.map(e => {
         const locked = e.already_paid || (!e.has_logged_hours && !e.linked_to_this_payment);
         return `
         <label style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;${locked ? 'opacity:0.55' : 'cursor:pointer'}">
           <input type="checkbox" class="pm-edit-event-cb" data-event-id="${e.id}" ${e.linked_to_this_payment ? 'checked' : ''} ${locked ? 'disabled' : ''}>
-          <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}</span>
+          <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}${e.students ? ' <span class="td-muted" style="font-size:11.5px">· ' + escHtmlBB(e.students) + '</span>' : ''}${e.own_student ? ' <span style="font-size:10.5px;font-weight:700;color:#7c3aed;background:#f3e8ff;border-radius:999px;padding:1px 7px">own student</span>' : ''}</span>
           ${e.already_paid
             ? '<span class="td-muted" style="font-size:11px">Paid on another payment</span>'
             : (e.has_logged_hours
-                ? `<span class="td-muted" style="font-size:11px">${fmtMoney(e.suggested_amount)}</span>`
+                ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(pmEventBasis(p, e))}">${fmtMoney(e.suggested_amount)}</span>`
                 : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
         </label>`;
       }).join('')}
