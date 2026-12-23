@@ -660,6 +660,7 @@ def init_db():
         ("bb_purchase_requests", "invoice_number",    "TEXT"),
         ("bb_purchase_requests", "invoice_due_date",  "TEXT"),
         ("bb_purchase_requests", "item_links",        "TEXT"),
+        ("bb_budgets",           "hard_cost_kind",    "TEXT"),
         ("bb_purchase_requests", "producer_acted_at", "TEXT"),
         ("bb_purchase_requests", "purchase_method",   "TEXT DEFAULT 'in_store'"),
         ("bb_purchase_requests", "item_url",          "TEXT"),
@@ -723,6 +724,29 @@ def init_db():
     c.execute("UPDATE bb_users SET is_active=1 WHERE is_active IS NULL")
     conn.commit()
     conn.close()
+    backfill_hard_cost_budgets()
+
+def backfill_hard_cost_budgets():
+    """Give already-approved shows their License / Venue rental lines. Skips a
+    line when the show already has its own department for it (older shows used
+    'Performance Space' / 'Licensing Rights' departments) so nothing is doubled."""
+    existing_names = {'license': {'license', 'licensing', 'licensing rights', 'rights'},
+                      'venue': {'venue', 'venue rental', 'performance space', 'performance venue', 'theater rental'}}
+    try:
+        conn = get_db()
+        for prod in conn.execute('SELECT * FROM bb_productions WHERE board_approved=1').fetchall():
+            prod = dict(prod)
+            names = {(r['name'] or '').strip().lower() for r in conn.execute(
+                'SELECT name FROM bb_budgets WHERE production_id=%s AND hard_cost_kind IS NULL', (prod['id'],)).fetchall()}
+            have = {r['hard_cost_kind'] for r in conn.execute(
+                'SELECT hard_cost_kind FROM bb_budgets WHERE production_id=%s AND hard_cost_kind IS NOT NULL', (prod['id'],)).fetchall()}
+            for kind, _label, col in HARD_COST_LINES:
+                if kind in have or names & existing_names[kind]:
+                    prod[col] = 0 if kind not in have else prod[col]
+            ensure_hard_cost_budgets(conn, prod)
+        conn.commit(); conn.close()
+    except Exception as e:
+        print(f'[HARD COSTS] backfill skipped: {e}')
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 def hash_pw(pw):
@@ -818,6 +842,58 @@ def pending_by_budget(conn):
                               AND (status LIKE 'pending%%' OR status='needs_revision')
                             GROUP BY budget_id""").fetchall()
     return {r['budget_id']: round(float(r['amt']), 2) for r in rows}
+
+# ─── Hard-cost budget lines (license, venue) ─────────────────────────────────
+# License and venue are reserved off the top of a show's budget as "hard
+# costs". Each also gets its own budget line (hard_cost_kind set) so the real
+# bill can be paid against it and estimated vs. actual shows like any
+# department. These lines are NOT department allocations: the hard-costs
+# total already reserves their money, so every "what's left to allocate" sum
+# skips them (DEPT_ONLY). The studio charge has no bill — HWTC charging
+# itself — so it stays a reserved amount with no budget line.
+HARD_COST_LINES = (('license', 'License', 'license_cost'), ('venue', 'Venue rental', 'venue_rate'))
+DEPT_ONLY = ' AND hard_cost_kind IS NULL'
+
+def ensure_hard_cost_budgets(conn, prod):
+    """Create or resize the License / Venue rental lines for an approved show.
+    The line always equals the estimate, so a bill above it shows as "over"."""
+    prod = dict(prod)
+    for kind, label, col in HARD_COST_LINES:
+        amount = round(float(prod.get(col) or 0), 2)
+        row = conn.execute('SELECT id, spent FROM bb_budgets WHERE production_id=%s AND hard_cost_kind=%s',
+                           (prod['id'], kind)).fetchone()
+        if row:
+            conn.execute('UPDATE bb_budgets SET total_amount=%s, is_active=1 WHERE id=%s', (amount, row['id']))
+        elif amount > 0:
+            conn.execute('''INSERT INTO bb_budgets (name, area, season, total_amount, production_id, hard_cost_kind)
+                            VALUES (%s,%s,%s,%s,%s,%s)''',
+                         (label, 'Hard costs', prod.get('season') or '', amount, prod['id'], kind))
+
+def show_cost_breakdown(prod, budgets, revenue_actual):
+    """Bottom line for one show. budgets: its active bb_budgets rows."""
+    dept = [b for b in budgets if not b.get('hard_cost_kind')]
+    out = {'departments_spent': round(sum(float(b['spent'] or 0) for b in dept), 2), 'hard_costs': []}
+    for kind, label, col in HARD_COST_LINES:
+        line = next((b for b in budgets if b.get('hard_cost_kind') == kind), None)
+        est = round(float(prod.get(col) or 0), 2)
+        paid = round(float(line['spent'] or 0), 2) if line else 0.0
+        if est or paid:
+            out['hard_costs'].append({'kind': kind, 'label': label, 'estimate': est, 'paid': paid,
+                                      'budget_id': line['id'] if line else None})
+    paid_hard = sum(h['paid'] for h in out['hard_costs'])
+    unpaid_hard = sum(max(0.0, h['estimate'] - h['paid']) for h in out['hard_costs'])
+    studio = round(float(prod.get('studio_charge') or 0), 2)
+    cash_out = round(out['departments_spent'] + paid_hard, 2)
+    out.update({
+        'studio_charge': studio,
+        'revenue_actual': round(revenue_actual, 2),
+        'cash_spent': cash_out,
+        'hard_costs_unpaid': round(unpaid_hard, 2),
+        'net_cash': round(revenue_actual - cash_out, 2),
+        'net_with_studio': round(revenue_actual - cash_out - studio, 2),
+        'net_cash_if_all_paid': round(revenue_actual - cash_out - unpaid_hard, 2),
+    })
+    return out
 
 def clean_item_links(raw):
     """A request can carry several product/order links, each with an optional
@@ -1823,7 +1899,7 @@ def create_budget():
         if prod:
             prod = dict(prod)
             existing_total = conn.execute(
-                'SELECT COALESCE(SUM(total_amount),0) as t FROM bb_budgets WHERE production_id=%s AND is_active=1',
+                'SELECT COALESCE(SUM(total_amount),0) as t FROM bb_budgets WHERE production_id=%s AND is_active=1' + DEPT_ONLY,
                 (prod_id,)).fetchone()['t']
             remaining = round((prod.get('total_budget') or 0) - (prod.get('hard_costs_total') or 0) - (existing_total or 0), 2)
             if amount > remaining + 0.01:
@@ -1846,6 +1922,9 @@ def update_budget(bid):
         if not b.get('production_id') or not is_producer_of(u['id'],b['production_id']):
             conn.close(); return jsonify({'error':'Insufficient permissions'}),403
     data = request.json
+    if b.get('hard_cost_kind') and any(k in data for k in ('total_amount', 'name', 'is_active', 'parent_id', 'production_id')):
+        conn.close()
+        return jsonify({'error': 'License and venue lines follow the hard costs on the Budget Approval tab — change them there.'}), 400
     # Same reconciliation as create_budget — increasing a department's amount
     # is really just a delayed version of setting it, so it needs the same
     # check against what's actually left to allocate (excluding this
@@ -1857,7 +1936,7 @@ def update_budget(bid):
             if prod:
                 prod = dict(prod)
                 existing_total = conn.execute(
-                    'SELECT COALESCE(SUM(total_amount),0) as t FROM bb_budgets WHERE production_id=%s AND is_active=1 AND id!=%s',
+                    'SELECT COALESCE(SUM(total_amount),0) as t FROM bb_budgets WHERE production_id=%s AND is_active=1 AND id!=%s' + DEPT_ONLY,
                     (b['production_id'], bid)).fetchone()['t']
                 remaining = round((prod.get('total_budget') or 0) - (prod.get('hard_costs_total') or 0) - (existing_total or 0), 2)
                 if new_amount > remaining + 0.01:
@@ -1891,6 +1970,8 @@ def delete_budget(bid):
     if u['role'] not in ('admin','treasurer','president','resident_producer'):
         if not b.get('production_id') or not is_producer_of(u['id'],b['production_id']):
             conn.close(); return jsonify({'error':'Insufficient permissions'}),403
+    if b.get('hard_cost_kind'):
+        conn.close(); return jsonify({'error': 'License and venue lines can’t be deleted — they follow the show’s hard costs.'}),400
     conn.execute('UPDATE bb_purchase_requests SET budget_id=NULL WHERE budget_id=%s',(bid,))
     conn.execute('DELETE FROM bb_budget_members WHERE budget_id=%s',(bid,))
     conn.execute('UPDATE bb_budgets SET parent_id=NULL WHERE parent_id=%s',(bid,))
@@ -2930,6 +3011,7 @@ def list_productions():
         prod['total_revenue_expected'] = exp
         prod['total_revenue_actual']   = act
         prod['net_cost'] = prod['total_spent'] - act
+        prod['bottom_line'] = show_cost_breakdown(prod, prod['budgets'], act)
         prod['i_am_producer'] = any(m['user_id']==u['id'] and m['member_role']=='producer' for m in prod['members'])
         prod['i_am_resident_producer'] = u['role'] == 'resident_producer' or \
             any(m['user_id']==u['id'] and m['member_role']=='resident_producer' for m in prod['members'])
@@ -3744,7 +3826,7 @@ def _historical_department_mix(conn, category, exclude_pid):
             break
         c = dict(c)
         rows = conn.execute('''SELECT name, total_amount FROM bb_budgets
-                               WHERE production_id=%s AND is_active=1''', (c['id'],)).fetchall()
+                               WHERE production_id=%s AND is_active=1 AND hard_cost_kind IS NULL''', (c['id'],)).fetchall()
         rows = [dict(r) for r in rows if (r['name'] or '').strip().lower() not in HARD_COST_LIKE_DEPARTMENT_NAMES]
         show_total = sum(r['total_amount'] for r in rows)
         if show_total <= 0:
@@ -4060,6 +4142,8 @@ def set_hard_costs(pid):
     conn.execute('''UPDATE bb_productions SET license_cost=%s, venue_rate=%s, est_concessions=%s,
         est_enrollment=%s, hard_costs_total=%s WHERE id=%s''',
         (license_cost, venue_rate, est_concessions, est_enrollment, hard_costs_total, pid))
+    if prod.get('board_approved'):
+        ensure_hard_cost_budgets(conn, dict(prod, license_cost=license_cost, venue_rate=venue_rate))
     conn.commit(); conn.close()
     return jsonify({'ok': True, 'hard_costs_total': hard_costs_total})
 
@@ -4168,6 +4252,7 @@ def board_approve_production(pid):
         board_approved=1, board_approved_at=%s, board_approved_by=%s,
         budget_approval_status='approved' WHERE id=%s''',
         (total_budget, now, u['id'], pid))
+    ensure_hard_cost_budgets(conn, prod)
     conn.commit()
     log_action(u['id'], 'board_approved_production', 'production', pid, f'Total budget ${total_budget:,.2f}')
     requester = get_user_email(prod.get('budget_requested_by')) if prod.get('budget_requested_by') else None
@@ -4438,7 +4523,7 @@ def get_concessions_estimate(pid):
     dept = dict(dept) if dept else None
     if dept:
         dept['pending'] = pending_by_budget(conn).get(dept['id'], 0)
-    alloc = conn.execute('SELECT COALESCE(SUM(total_amount),0) AS t FROM bb_budgets WHERE production_id=%s AND is_active=1',
+    alloc = conn.execute('SELECT COALESCE(SUM(total_amount),0) AS t FROM bb_budgets WHERE production_id=%s AND is_active=1' + DEPT_ONLY,
                          (pid,)).fetchone()['t']
     unallocated = round((p.get('total_budget') or 0) - (p.get('hard_costs_total') or 0) - float(alloc or 0), 2)
     fresh = request.args.get('refresh') == '1'
@@ -4552,7 +4637,7 @@ def apply_concessions_estimate(pid):
                            AND LOWER(name)=LOWER(%s) LIMIT 1''', (pid, CONC_DEPARTMENT_NAME)).fetchone()
     dept = dict(dept) if dept else None
     current = float(dept['total_amount']) if dept else 0.0
-    alloc = conn.execute('SELECT COALESCE(SUM(total_amount),0) AS t FROM bb_budgets WHERE production_id=%s AND is_active=1',
+    alloc = conn.execute('SELECT COALESCE(SUM(total_amount),0) AS t FROM bb_budgets WHERE production_id=%s AND is_active=1' + DEPT_ONLY,
                          (pid,)).fetchone()['t']
     unallocated = round((p.get('total_budget') or 0) - (p.get('hard_costs_total') or 0) - float(alloc or 0), 2)
     if est['total'] - current > unallocated + 0.005:
@@ -6463,95 +6548,6 @@ def delete_contractor_bank_account(cid, bid):
 
 # ── Payments ─────────────────────────────────────────────────────────────────
 
-# ── Instructor pay per class/lesson (kept in step with RoleCall) ──────────
-# RoleCall's payroll report uses the same rules (instructor_pay_for_event in
-# RoleCall's app.py). If you change one, change the other.
-#   hourly     rate x the class's own length (else the program's meeting time)
-#   per_class  rate, once
-#   percent    rate % of what the students paid for this class/lesson
-# Students the instructor brought in themselves (RoleCall's
-# program_own_students) are paid at the program's own_student_rate instead.
-def _rc_own_student_keys(conn, program_id):
-    try:
-        rows = conn.execute('SELECT student_key FROM program_own_students WHERE program_id=%s', (program_id,)).fetchall()
-        return {r['student_key'] for r in rows}
-    except Exception:
-        try: conn.rollback()
-        except Exception: pass
-        return set()   # RoleCall hasn't created the table yet
-
-
-def _rc_reg_student_key(r):
-    if r.get('youth_id'):
-        return 'y:' + str(r['youth_id'])
-    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip().lower()
-    if r.get('registration_form_type') == 'adult' and not nm:
-        nm = (r.get('guardian_name') or '').strip().lower()
-    return 'n:' + (r.get('guardian_email') or '').strip().lower() + '|' + ' '.join(nm.split())
-
-
-def _rc_reg_student_name(r):
-    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip()
-    return nm or (r.get('guardian_name') or '').strip() or 'Student'
-
-
-def _rc_reg_net_cents(r):
-    if r.get('is_comped'):
-        return 0
-    paid = r.get('amount_paid_cents')
-    if paid is None:
-        paid = r.get('amount_paid') or 0
-    return max(0, int(paid or 0) + int(r.get('gift_cert_cents') or 0) - int(r.get('refund_amount_cents') or 0))
-
-
-def _rc_instructor_pay_for_event(conn, prog, ev, own_keys, cache):
-    import json as _j
-    rate_type = prog.get('pay_rate_type') or 'hourly'
-    rate = float(prog.get('pay_rate_amount') or 0)
-    own_rate = prog.get('own_student_rate')
-    own_rate = float(own_rate) if own_rate not in (None, '') else None
-    hours = _pc_hours_between(ev.get('start_time') or '', ev.get('end_time') or '') \
-        or _pc_hours_between(prog.get('meeting_start_time') or '', prog.get('meeting_end_time') or '')
-    if 'regs' not in cache:
-        try:
-            cache['regs'] = [dict(r) for r in conn.execute("""SELECT * FROM program_registrations WHERE program_id=%s
-                AND status NOT IN ('cancelled','waitlisted','pending_payment')""", (prog['id'],)).fetchall()]
-        except Exception:
-            try: conn.rollback()
-            except Exception: pass
-            cache['regs'] = []
-        row = conn.execute("""SELECT COUNT(*) AS n FROM events WHERE program_id=%s
-            AND COALESCE(status,'active') != 'cancelled'""", (prog['id'],)).fetchone()
-        cache['n_events'] = (row or {}).get('n') or 1
-    students = []
-    sid = ev.get('linked_session_id')
-    for r in cache['regs']:
-        try:
-            sids = _j.loads(r.get('session_ids') or '[]') or []
-        except Exception:
-            sids = []
-        if sid:
-            if sid not in sids:
-                continue
-            share = _rc_reg_net_cents(r) / max(1, len(sids))
-        else:
-            if sids:
-                continue
-            share = _rc_reg_net_cents(r) / max(1, int(cache['n_events']))
-        students.append((_rc_reg_student_name(r), _rc_reg_student_key(r) in own_keys, share))
-    revenue = sum(x[2] for x in students)
-    own_any = bool(sid) and any(x[1] for x in students)
-    if rate_type == 'percent':
-        amount = sum(x[2] * ((own_rate if (x[1] and own_rate is not None) else rate) / 100.0) for x in students) / 100.0
-        used = own_rate if (own_any and own_rate is not None and all(x[1] for x in students)) else rate
-    else:
-        used = own_rate if (own_any and own_rate is not None) else rate
-        amount = used if rate_type == 'per_class' else used * hours
-    return {'amount': round(amount, 2), 'rate_type': rate_type, 'rate': used, 'hours': round(hours, 2),
-            'revenue_cents': int(round(revenue)), 'own_student': any(x[1] for x in students) and own_rate is not None,
-            'students': [x[0] for x in students]}
-
-
 @app.route('/api/contractors/<int:cid>/payable-events', methods=['GET'])
 def get_contractor_payable_events(cid):
     """Pulls the RoleCall volunteer linked to this contractor and shows their
@@ -6574,19 +6570,10 @@ def get_contractor_payable_events(cid):
     if not vol:
         conn.close()
         return jsonify({'linked': False, 'programs': []})
-    try:
-        programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount, own_student_rate,
-            meeting_start_time, meeting_end_time FROM youth_programs
-            WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
-            (vol['id'],)).fetchall()
-    except Exception:
-        # RoleCall hasn't added own_student_rate yet
-        try: conn.rollback()
-        except Exception: pass
-        programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount, NULL AS own_student_rate,
-            meeting_start_time, meeting_end_time FROM youth_programs
-            WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
-            (vol['id'],)).fetchall()
+    programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount,
+        meeting_start_time, meeting_end_time FROM youth_programs
+        WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
+        (vol['id'],)).fetchall()
     already_linked_ids = set()
     if exclude_payment_id:
         rows = conn.execute('SELECT rolecall_event_id FROM bb_contractor_payment_events WHERE payment_id=%s',
@@ -6601,10 +6588,8 @@ def get_contractor_payable_events(cid):
             suggested_per_session = pay_rate_amount
         else:
             suggested_per_session = round(pay_rate_amount * session_hours, 2)
-        events = conn.execute('''SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
+        events = conn.execute('''SELECT id, name, event_date FROM events
             WHERE program_id=%s ORDER BY event_date''', (p['id'],)).fetchall()
-        own_keys = _rc_own_student_keys(conn, p['id'])
-        pay_cache = {}
         events = [dict(e) for e in events]
         # Registered class sessions don't always get a real `events` row —
         # RoleCall only creates one when someone confirms it for hour-logging/
@@ -6615,7 +6600,7 @@ def get_contractor_payable_events(cid):
         # a real event exists and hours get logged against it (see below);
         # hours can only ever be logged against a real events.id, never a
         # program_sessions.id directly.
-        sessions = conn.execute('''SELECT ps.id, ps.name, ps.start_date, ps.start_time, ps.end_time FROM program_sessions ps
+        sessions = conn.execute('''SELECT ps.id, ps.name, ps.start_date FROM program_sessions ps
             WHERE ps.program_id=%s AND ps.start_date IS NOT NULL AND ps.start_date != ''
             AND EXISTS (SELECT 1 FROM program_registrations pr
                 WHERE pr.program_id=ps.program_id
@@ -6624,8 +6609,7 @@ def get_contractor_payable_events(cid):
             AND NOT EXISTS (SELECT 1 FROM events e3 WHERE e3.linked_session_id=ps.id)
             ORDER BY ps.start_date''', (p['id'],)).fetchall()
         for s in sessions:
-            events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True,
-                           'start_time': s.get('start_time'), 'end_time': s.get('end_time'), 'linked_session_id': s['id']})
+            events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True})
         events.sort(key=lambda e: e['event_date'] or '')
         event_list = []
         for e in events:
@@ -6651,18 +6635,10 @@ def get_contractor_payable_events(cid):
                 params.append(exclude_payment_id)
             paid_q += ' LIMIT 1'
             paid_row = conn.execute(paid_q, tuple(params)).fetchone()
-            # Same per-class/lesson math RoleCall's payroll report uses: the
-            # class's own length, percentage splits of what students paid, and
-            # the instructor's-own-student rate.
-            pay = _rc_instructor_pay_for_event(conn, p, e, own_keys, pay_cache)
             event_list.append({
                 'id': e['id'], 'name': e['name'], 'event_date': e['event_date'],
-                'session_hours': pay['hours'],
-                'suggested_amount': pay['amount'],
-                'rate_used': pay['rate'],
-                'revenue': round(pay['revenue_cents'] / 100.0, 2),
-                'own_student': pay['own_student'],
-                'students': ', '.join(pay['students'][:3]) + ('…' if len(pay['students']) > 3 else ''),
+                'session_hours': round(session_hours, 2),
+                'suggested_amount': suggested_per_session,
                 'already_paid': bool(paid_row),
                 'has_logged_hours': has_logged_hours,
                 'logged_hours': round(logged_hours, 2),
@@ -6674,7 +6650,6 @@ def get_contractor_payable_events(cid):
             'expected_pay': float(p['instructor_expected_pay'] or 0),
             'pay_rate_type': pay_rate_type,
             'pay_rate_amount': pay_rate_amount,
-            'own_student_rate': (float(p['own_student_rate']) if p.get('own_student_rate') is not None else None),
             'session_hours': round(session_hours, 2),
             'suggested_per_session': suggested_per_session,
             'events': event_list,
