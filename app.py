@@ -1075,9 +1075,12 @@ def get_rolecall_rising_stars_revenue(conn, rc_production_id):
             COALESCE((SELECT SUM(pending_step_up_amount) FROM dedup_regs WHERE status='confirmed'), 0) AS pending_step_up_cents,
             COALESCE((SELECT SUM(amount) FROM waitlist_amt), 0) AS waitlist_cents,
             (SELECT COUNT(*) FROM dedup_regs WHERE status='confirmed') AS confirmed_regs,
-            (SELECT COUNT(*) FROM program_registrations WHERE production_id=%s AND status='pending_payment') AS pending_regs
+            (SELECT COUNT(*) FROM program_registrations WHERE production_id=%s AND status='pending_payment') AS pending_regs,
+            (SELECT COUNT(*) FROM program_registrations WHERE production_id=%s AND status != 'cancelled') AS any_regs,
+            COALESCE(prod.registration_status, 'draft') AS registration_status,
+            COALESCE(prod.price, 0) AS price
         FROM productions prod WHERE prod.id = %s''',
-            (rc_production_id, rc_production_id, rc_production_id, rc_production_id)).fetchone()
+            (rc_production_id, rc_production_id, rc_production_id, rc_production_id, rc_production_id)).fetchone()
     except Exception as e:
         app.logger.warning(f'RoleCall revenue read failed for {rc_production_id}: {e}')
         return None
@@ -1094,6 +1097,10 @@ def get_rolecall_rising_stars_revenue(conn, rc_production_id):
         'pending_dollars':    round(pending_step_up + waitlist, 2),
         'confirmed_regs':     int(row.get('confirmed_regs') or 0),
         'pending_regs':       int(row.get('pending_regs') or 0),
+        # A show linked to RoleCall only for ticket sales has no enrollment:
+        # registration never opened, no price, nobody registered.
+        'takes_registrations': bool(int(row.get('any_regs') or 0) or int(row.get('price') or 0)
+                                    or (row.get('registration_status') or 'draft') != 'draft'),
     }
 
 def rolecall_revenue_line(conn, pid):
@@ -1106,6 +1113,8 @@ def rolecall_revenue_line(conn, pid):
     if not link:
         return None
     rev = get_rolecall_rising_stars_revenue(conn, link['rc_production_id'])
+    if rev is not None and not rev.get('takes_registrations'):
+        return None   # ticketed show, not a Rising Stars/enrollment program
     if rev is None:
         # Link exists but RoleCall is unreachable — surface a zeroed, flagged row.
         return {
