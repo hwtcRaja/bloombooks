@@ -2343,6 +2343,28 @@ async function doDeleteBudget(id) {
 // ── Productions ───────────────────────────────────────────────────────────────
 let _prodAllUsers = [];
 
+// ── Productions page: filters + compact list ─────────────────────────────────
+let _prodList = [];
+let _prodOpen = {};   // id → expanded in list view
+let _prodF = (() => {
+  const d = {q:'', status:'active', season:'', category:'', mine:false, sort:'season', view:'list'};
+  try { return Object.assign(d, JSON.parse(localStorage.getItem('bb_prod_filters')||'{}'), {q:''}); } catch(e) { return d; }
+})();
+function _saveProdF() { try { localStorage.setItem('bb_prod_filters', JSON.stringify(_prodF)); } catch(e) {} }
+
+function prodTotals(p) {
+  const deptBudgetTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
+  const hardCosts = p.hard_costs_total||0;
+  const totalBudget = p.total_budget || (hardCosts + deptBudgetTotal);
+  const totalSpent  = hardCostsCommitted(p) + deptOnly(p.budgets).reduce((s,b)=>s+b.spent,0);
+  const pending = (p.budgets||[]).reduce((s,b)=>s+(b.pending||0),0);
+  return {totalBudget, totalSpent, pending};
+}
+function prodIsMine(p) {
+  return p.i_am_producer || p.i_am_resident_producer || (p.members||[]).some(m => m.user_id === currentUser.id);
+}
+function prodSeasonKey(s) { const m = String(s||'').match(/\d{4}/g); return m ? Math.max(...m.map(Number)) : 0; }
+
 async function renderProductions() {
   const canCreate = ['admin','treasurer','president','resident_producer'].includes(currentUser.role);
   document.getElementById('tb-actions').innerHTML = canCreate
@@ -2354,7 +2376,16 @@ async function renderProductions() {
       canCreate ? api('GET', '/users') : Promise.resolve([])
     ]);
     _prodAllUsers = allUsers;
+    _prodList = prods;
+    drawProductionsPage(canCreate);
+  } catch(e) {
+    document.getElementById('content').innerHTML = `<div class="empty"><p>${e.message}</p></div>`;
+  }
+}
 
+function drawProductionsPage(canCreate) {
+    if (canCreate === undefined) canCreate = ['admin','treasurer','president','resident_producer'].includes(currentUser.role);
+    const prods = _prodList;
     if (prods.length === 0) {
       document.getElementById('content').innerHTML = `
         <div class="empty"><h3>No productions yet</h3>
@@ -2362,8 +2393,124 @@ async function renderProductions() {
         </div>`;
       return;
     }
+    const seasons = [...new Set(prods.map(p=>p.season).filter(Boolean))].sort((a,b)=>prodSeasonKey(b)-prodSeasonKey(a) || String(b).localeCompare(String(a)));
+    const cats = [...new Set(prods.map(p=>p.category).filter(Boolean))].sort();
+    if (_prodF.season && !seasons.includes(_prodF.season)) _prodF.season = '';
+    if (_prodF.category && !cats.includes(_prodF.category)) _prodF.category = '';
+    const cnt = st => prods.filter(p => st==='all' || p.status===st).length;
+    const seg = (val,label) => `<button class="btn btn-sm ${_prodF.status===val?'btn-primary':'btn-outline'}" onclick="setProdF('status','${val}')">${label} <span style="opacity:.7">${cnt(val)}</span></button>`;
 
-    document.getElementById('content').innerHTML = prods.map(p => {
+    document.getElementById('content').innerHTML = `
+      <div class="card mb-16"><div class="card-body" style="padding:12px 16px">
+        <div class="flex gap-8 flex-wrap flex-center">
+          <input type="search" id="pf-q" class="form-input" style="max-width:220px;padding:6px 10px" placeholder="Search shows or people…" value="${_prodF.q.replace(/"/g,'&quot;')}" oninput="setProdF('q', this.value)">
+          <div class="flex gap-4">${seg('active','Active')}${seg('closed','Closed')}${seg('archived','Archived')}${seg('all','All')}</div>
+          <select class="form-select" style="width:auto;padding:6px 10px" onchange="setProdF('season', this.value)">
+            <option value="">All seasons</option>${seasons.map(s=>`<option ${_prodF.season===s?'selected':''} value="${s}">${s}</option>`).join('')}
+          </select>
+          ${cats.length ? `<select class="form-select" style="width:auto;padding:6px 10px" onchange="setProdF('category', this.value)">
+            <option value="">All categories</option>${cats.map(c=>`<option ${_prodF.category===c?'selected':''} value="${c}">${c}</option>`).join('')}
+          </select>` : ''}
+          <label class="text-sm flex flex-center gap-4" style="cursor:pointer"><input type="checkbox" ${_prodF.mine?'checked':''} onchange="setProdF('mine', this.checked)"> My shows</label>
+          <span style="flex:1"></span>
+          <select class="form-select" style="width:auto;padding:6px 10px" onchange="setProdF('sort', this.value)">
+            <option value="season" ${_prodF.sort==='season'?'selected':''}>Sort: Season</option>
+            <option value="opening" ${_prodF.sort==='opening'?'selected':''}>Sort: Opening date</option>
+            <option value="name" ${_prodF.sort==='name'?'selected':''}>Sort: Name</option>
+            <option value="spent" ${_prodF.sort==='spent'?'selected':''}>Sort: Most spent</option>
+            <option value="net" ${_prodF.sort==='net'?'selected':''}>Sort: Net (cash)</option>
+          </select>
+          <div class="flex gap-4">
+            <button class="btn btn-sm ${_prodF.view==='list'?'btn-primary':'btn-outline'}" onclick="setProdF('view','list')" title="Compact list">List</button>
+            <button class="btn btn-sm ${_prodF.view==='cards'?'btn-primary':'btn-outline'}" onclick="setProdF('view','cards')" title="Full cards">Cards</button>
+          </div>
+        </div>
+      </div></div>
+      <div id="prod-results"></div>`;
+    renderProdResults();
+}
+
+function setProdF(k, v) {
+  _prodF[k] = v; _saveProdF();
+  if (k === 'q') { renderProdResults(); return; }
+  renderProductions_fromCache();
+}
+function renderProductions_fromCache() { drawProductionsPage(); }
+
+function filteredProductions() {
+  const q = _prodF.q.trim().toLowerCase();
+  let list = _prodList.filter(p =>
+    (_prodF.status==='all' || p.status===_prodF.status) &&
+    (!_prodF.season || p.season===_prodF.season) &&
+    (!_prodF.category || p.category===_prodF.category) &&
+    (!_prodF.mine || prodIsMine(p)) &&
+    (!q || [p.name, p.season, p.category, p.description, ...(p.members||[]).map(m=>m.name), ...(p.budgets||[]).map(b=>b.name)]
+            .some(x => String(x||'').toLowerCase().includes(q))));
+  const opening = p => p.first_performance_date || '9999';
+  const sorters = {
+    season:  (a,b) => prodSeasonKey(b.season)-prodSeasonKey(a.season) || opening(a).localeCompare(opening(b)) || a.name.localeCompare(b.name),
+    opening: (a,b) => opening(a).localeCompare(opening(b)) || a.name.localeCompare(b.name),
+    name:    (a,b) => a.name.localeCompare(b.name),
+    spent:   (a,b) => prodTotals(b).totalSpent - prodTotals(a).totalSpent,
+    net:     (a,b) => ((b.bottom_line||{}).net_cash||0) - ((a.bottom_line||{}).net_cash||0),
+  };
+  return list.sort(sorters[_prodF.sort] || sorters.season);
+}
+
+function renderProdResults() {
+  const el = document.getElementById('prod-results'); if (!el) return;
+  const list = filteredProductions();
+  if (list.length === 0) {
+    el.innerHTML = `<div class="empty"><p>No productions match these filters.</p>
+      <button class="btn btn-outline btn-sm mt-8" onclick="_prodF.q='';_prodF.season='';_prodF.category='';_prodF.mine=false;_prodF.status='all';_saveProdF();renderProductions_fromCache()">Clear filters</button></div>`;
+    return;
+  }
+  if (_prodF.view === 'cards') { el.innerHTML = list.map(productionCardHtml).join(''); return; }
+
+  let lastSeason = null, rows = '';
+  list.forEach(p => {
+    if (_prodF.sort === 'season' && p.season !== lastSeason) {
+      lastSeason = p.season;
+      rows += `<tr><td colspan="7" style="background:var(--cream2,#f4f1ea);font-weight:700;font-size:12px;padding:6px 12px;letter-spacing:.03em">${p.season || 'No season'}</td></tr>`;
+    }
+    rows += productionRowHtml(p);
+  });
+  el.innerHTML = `<div class="card"><div style="overflow-x:auto"><table class="table" style="width:100%">
+    <thead><tr>
+      <th style="text-align:left">Production</th><th style="text-align:left">Opens</th><th style="text-align:left">Producer</th>
+      <th style="text-align:left;min-width:180px">Spent of budget</th><th style="text-align:right">Pending</th><th style="text-align:right">Net (cash)</th><th></th>
+    </tr></thead><tbody>${rows}</tbody></table></div></div>
+    <div class="text-xs text-muted mt-8">${list.length} of ${_prodList.length} productions · click a row to see departments and team</div>`;
+}
+
+function productionRowHtml(p) {
+  const t = prodTotals(p);
+  const pct = t.totalBudget>0 ? Math.min(100,(t.totalSpent/t.totalBudget)*100) : 0;
+  const producers = (p.members||[]).filter(m=>m.member_role==='producer').map(m=>m.name).join(', ');
+  const canManage = ['admin','treasurer','president','resident_producer'].includes(currentUser.role) || p.i_am_producer || p.i_am_resident_producer;
+  const bl = p.bottom_line;
+  const net = (p.total_revenue_actual>0 && bl) ? `<strong style="color:${bl.net_cash<0?'var(--red)':'var(--green)'}">${fmtMoney(bl.net_cash)}</strong>` : '<span class="text-muted">—</span>';
+  const open = !!_prodOpen[p.id];
+  return `<tr style="cursor:pointer" onclick="toggleProdRow(${p.id})">
+      <td><div class="fw-600">${open?'▾':'▸'} ${p.name}</div>
+        <div class="flex gap-4 mt-4 flex-wrap">
+          ${p.status!=='active'?`<span class="badge badge-denied">${p.status}</span>`:''}
+          ${p.category?`<span class="badge badge-treasurer">${p.category}</span>`:''}
+          ${_prodF.sort!=='season'?`<span class="text-xs text-muted">${p.season||''}</span>`:''}
+        </div></td>
+      <td class="text-sm">${p.first_performance_date ? fmtDate(p.first_performance_date) : '<span class="text-muted">—</span>'}</td>
+      <td class="text-sm">${producers || '<span class="text-muted">—</span>'}</td>
+      <td><div class="text-xs mb-4">${fmtMoney(t.totalSpent)} <span class="text-muted">of ${fmtMoney(t.totalBudget)}</span></div>
+        <div class="budget-bar-wrap" style="height:5px"><div class="budget-bar-fill ${pct>90?'danger':pct>70?'warn':''}" style="width:${pct}%;height:5px"></div></div></td>
+      <td class="text-sm" style="text-align:right">${t.pending>0?`<span style="color:var(--amber)">${fmtMoney(t.pending)}</span>`:'<span class="text-muted">—</span>'}</td>
+      <td class="text-sm" style="text-align:right">${net}</td>
+      <td style="text-align:right">${canManage?`<button class="btn btn-primary btn-sm" onclick="event.stopPropagation();openProductionDetail(${p.id})">Manage →</button>`:''}</td>
+    </tr>
+    ${open ? `<tr><td colspan="7" style="padding:0 12px 12px;background:var(--cream,#faf8f3)">${productionCardHtml(p)}</td></tr>` : ''}`;
+}
+function toggleProdRow(id) { _prodOpen[id] = !_prodOpen[id]; renderProdResults(); }
+
+function productionCardHtml(p) {
       const deptBudgetTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
       const hardCosts = p.hard_costs_total||0;
       const totalBudget = p.total_budget || (hardCosts + deptBudgetTotal);
@@ -2424,10 +2571,6 @@ async function renderProductions() {
           </div>
         </div>
       </div>`;
-    }).join('');
-  } catch(e) {
-    document.getElementById('content').innerHTML = `<div class="empty"><p>${e.message}</p></div>`;
-  }
 }
 
 function showProductionModal() {
