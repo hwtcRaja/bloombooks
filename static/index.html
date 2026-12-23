@@ -684,6 +684,15 @@ async function loadBudgets() {
   } catch(e) {}
 }
 
+// ── Hard-cost lines (License, Venue rental) ──────────────────────────────────
+// Their money is already reserved as hard costs, so they never count toward
+// department allocations — only their spending is real.
+const deptOnly  = list => (list||[]).filter(b => !b.hard_cost_kind);
+const hardLines = list => (list||[]).filter(b => b.hard_cost_kind);
+// Hard costs reserved, plus anything a line has gone over its estimate
+const hardCostsCommitted = p => round2((p.hard_costs_total||0) +
+  hardLines(p.budgets).reduce((a,b) => a + Math.max(0, (+b.spent||0) - (+b.total_amount||0)), 0));
+
 // ── Dashboard budget overview ────────────────────────────────────────────────
 // One line for the organization and one per current show, each the sum of its
 // real budgets (a category's total comes from its sub-budgets, never counted
@@ -2049,7 +2058,8 @@ async function renderBudgets() {
   try {
     const budgets = await api('GET', '/budgets');
 
-    const budgetCard = (b, canEdit) => {
+    const budgetCard = (b, canEditAll) => {
+      const canEdit = canEditAll && !b.hard_cost_kind;
       const pct = b.total_amount > 0 ? Math.min(100, (b.spent/b.total_amount)*100) : 0;
       const remaining = b.total_amount - b.spent;
       const cls = pct>90?'danger':pct>70?'warn':'';
@@ -2354,10 +2364,10 @@ async function renderProductions() {
     }
 
     document.getElementById('content').innerHTML = prods.map(p => {
-      const deptBudgetTotal = p.budgets.reduce((s,b)=>s+b.total_amount,0);
+      const deptBudgetTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
       const hardCosts = p.hard_costs_total||0;
       const totalBudget = p.total_budget || (hardCosts + deptBudgetTotal);
-      const totalSpent  = hardCosts + (p.total_spent||0);
+      const totalSpent  = hardCostsCommitted(p) + deptOnly(p.budgets).reduce((s,b)=>s+b.spent,0);
       const pct = totalBudget>0 ? Math.min(100,(totalSpent/totalBudget)*100) : 0;
       const producers = p.members.filter(m=>m.member_role==='producer');
       const members   = p.members.filter(m=>m.member_role==='member');
@@ -2382,7 +2392,7 @@ async function renderProductions() {
               <div class="text-xs text-muted fw-600 mb-8">BUDGET OVERVIEW</div>
               <div class="fw-600" style="font-size:20px">${fmtMoney(totalBudget)}</div>
               <div class="text-xs text-muted mb-8">Spent ${fmtMoney(totalSpent)} · Remaining ${fmtMoney(totalBudget-totalSpent)}</div>
-              ${p.total_revenue_actual > 0 ? `<div class="text-xs mb-8" style="color:var(--green)">Revenue received: ${fmtMoney(p.total_revenue_actual)} · Net cost: ${fmtMoney(p.net_cost)}</div>` : p.total_revenue_expected > 0 ? `<div class="text-xs text-muted mb-8">Projected revenue: ${fmtMoney(p.total_revenue_expected)}</div>` : ''}
+              ${p.total_revenue_actual > 0 && p.bottom_line ? `<div class="text-xs mb-8"><span style="color:var(--green)">Revenue received: ${fmtMoney(p.total_revenue_actual)}</span> · Net (cash): <strong style="color:${p.bottom_line.net_cash<0?'var(--red)':'var(--green)'}">${fmtMoney(p.bottom_line.net_cash)}</strong> · with studio use: ${fmtMoney(p.bottom_line.net_with_studio)}</div>` : p.total_revenue_expected > 0 ? `<div class="text-xs text-muted mb-8">Projected revenue: ${fmtMoney(p.total_revenue_expected)}</div>` : ''}
               <div class="budget-bar-wrap mb-12"><div class="budget-bar-fill ${pct>90?'danger':pct>70?'warn':''}" style="width:${pct}%"></div></div>
               ${p.budgets.map(b=>{
                 const bp=b.total_amount>0?Math.min(100,(b.spent/b.total_amount)*100):0;
@@ -2593,9 +2603,9 @@ async function openProductionDetail(pid) {
 
 function renderProductionDetail() {
   const p = _currentProd;
-  const deptBudgetTotal = p.budgets.reduce((s,b)=>s+b.total_amount,0);
-  const deptSpent = p.total_spent||0;
-  const hardCosts = p.hard_costs_total||0;
+  const deptBudgetTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
+  const deptSpent = deptOnly(p.budgets).reduce((s,b)=>s+b.spent,0);
+  const hardCosts = hardCostsCommitted(p);
   // Prefer the real board-approved total once it exists; before approval,
   // fall back to what's actually been committed so far (hard costs + any
   // department allocations) rather than showing $0 just because department
@@ -2651,9 +2661,10 @@ function renderProdTab() {
   const tc = document.getElementById('prod-tab-content');
 
   if (_prodTab === 'departments') {
-    const deptTotal = p.budgets.reduce((s,b)=>s+b.total_amount,0);
-    const deptSpent = p.budgets.reduce((s,b)=>s+b.spent,0);
-    const deptPending = p.budgets.reduce((s,b)=>s+(+b.pending||0),0);
+    const depts = deptOnly(p.budgets), hard = hardLines(p.budgets);
+    const deptTotal = depts.reduce((s,b)=>s+b.total_amount,0);
+    const deptSpent = depts.reduce((s,b)=>s+b.spent,0);
+    const deptPending = depts.reduce((s,b)=>s+(+b.pending||0),0);
     const unallocated = round2((p.remaining_balance||0) - deptTotal);
     const unspent = round2(deptTotal - deptSpent);
     tc.innerHTML = `
@@ -2676,10 +2687,30 @@ function renderProdTab() {
           </div>
         </div>
       </div></div>
+      ${hard.length || p.studio_charge ? `
+        <div class="card mb-16"><div class="card-header"><span class="card-title">Hard costs</span>
+          <span class="text-xs text-muted" style="margin-left:8px">set on the Budget Approval tab · reserved before departments</span></div>
+          <div class="card-body">
+            ${hard.map(b => {
+              const pct = b.total_amount>0?Math.min(100,(b.spent/b.total_amount)*100):0;
+              const left = b.total_amount - b.spent;
+              return `<div class="mb-12">
+                <div class="flex flex-center mb-4">
+                  <span class="fw-600 text-sm">${escHtmlBB(b.name)}</span>
+                  <span style="margin-left:auto" class="text-sm">${b.spent>0 ? `<strong>${fmtMoney(b.spent)}</strong> paid of ${fmtMoney(b.total_amount)}` : `${fmtMoney(b.total_amount)} estimated · <span class="text-muted">not paid yet</span>`}</span>
+                </div>
+                <div class="budget-bar-wrap" style="height:5px"><div class="budget-bar-fill ${left<0?'danger':''}" style="width:${pct}%;height:5px"></div>${pendingSeg(b,'5px')}</div>
+                <div class="text-xs text-muted mt-4">${left<0 ? `<span style="color:var(--red)">${fmtMoney(-left)} over the estimate</span> · ` : ''}${b.pending>0?`<span style="color:var(--amber)">${fmtMoney(b.pending)} pending approval</span> · `:''}Pay the bill by submitting an <strong>Invoice</strong> on the “${escHtmlBB(b.name)}” budget.</div>
+              </div>`;
+            }).join('')}
+            ${p.studio_charge ? `<div class="flex flex-center text-sm" style="border-top:1px solid var(--border);padding-top:8px">
+              <span class="fw-600">Studio use</span><span class="text-xs text-muted" style="margin-left:8px">HWTC’s own space — reserved, no bill to pay</span>
+              <span style="margin-left:auto">${fmtMoney(p.studio_charge)}</span></div>` : ''}
+          </div></div>` : ''}
       ${canManage ? `<div class="flex mb-16"><button class="btn btn-primary btn-sm" style="margin-left:auto" onclick="showAddDeptModal()">+ Add department</button></div>` : ''}
-      ${p.budgets.length === 0
+      ${depts.length === 0
         ? `<div class="empty"><h3>No departments yet</h3><p>Add departments like Props, Costumes, Lighting — each with their own budget cap.</p></div>`
-        : p.budgets.map(b => {
+        : depts.map(b => {
             const pct = b.total_amount>0?Math.min(100,(b.spent/b.total_amount)*100):0;
             const remaining = b.total_amount - b.spent;
             return `<div class="card mb-12">
@@ -3659,6 +3690,53 @@ async function renderForecastTab() {
 
 function round2(n) { return Math.round(n * 100) / 100; }
 
+// ── Show bottom line (Revenue tab) ───────────────────────────────────────────
+// Revenue received minus every dollar actually spent (departments + license +
+// venue) = Net (cash). Studio use is HWTC's own space — no money leaves the
+// bank — so it's shown as a second net rather than mixed into the cash one.
+function showBottomLine(p, revenue, revenueExpected) {
+  const b = p.bottom_line || {departments_spent: p.total_spent||0, hard_costs: [], studio_charge: p.studio_charge||0};
+  const paidHard = b.hard_costs.reduce((a,h)=>a+h.paid, 0);
+  const unpaidHard = b.hard_costs.reduce((a,h)=>a+Math.max(0, h.estimate-h.paid), 0);
+  const cashOut = round2(b.departments_spent + paidHard);
+  const netCash = round2(revenue - cashOut);
+  const netStudio = round2(netCash - (b.studio_charge||0));
+  const netIfPaid = round2(netCash - unpaidHard);
+  const sign = v => `<span style="color:${v<0?'var(--red)':'var(--green)'}">${v<0?'−':''}${fmtMoney(Math.abs(v))}</span>`;
+  const row = (label, amt, note='', cls='') => `
+    <div class="flex flex-center ${cls}" style="padding:5px 0">
+      <span>${label}${note ? ` <span class="text-xs text-muted">${note}</span>` : ''}</span>
+      <span style="margin-left:auto">${amt}</span></div>`;
+  return `
+    <div class="card mb-16"><div class="card-header"><span class="card-title">Bottom line</span>
+      <span class="text-xs text-muted" style="margin-left:8px">what this show actually made</span></div>
+      <div class="card-body">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:14px">
+          <div style="background:var(--cream);border-radius:8px;padding:12px 14px">
+            <div class="text-xs text-muted">Net (cash)</div>
+            <div class="fw-600" style="font-size:24px">${sign(netCash)}</div>
+            <div class="text-xs text-muted">revenue received − money actually spent</div>
+          </div>
+          <div style="background:var(--cream);border-radius:8px;padding:12px 14px">
+            <div class="text-xs text-muted">Net including studio use</div>
+            <div class="fw-600" style="font-size:24px">${sign(netStudio)}</div>
+            <div class="text-xs text-muted">also counts ${fmtMoney(b.studio_charge||0)} of HWTC studio time</div>
+          </div>
+        </div>
+        <div class="text-sm">
+          ${row('Revenue received', `<span style="color:var(--green)">${fmtMoney(revenue)}</span>`, revenueExpected > revenue ? `(${fmtMoney(revenueExpected)} projected)` : '')}
+          ${row('Department spending', `−${fmtMoney(b.departments_spent)}`, '', 'mt-4')}
+          ${b.hard_costs.map(h => row(escHtmlBB(h.label), `−${fmtMoney(h.paid)}`,
+              h.paid >= h.estimate ? (h.paid > h.estimate ? `<span style="color:var(--red)">(${fmtMoney(h.paid-h.estimate)} over estimate)</span>` : '(paid)')
+              : h.paid > 0 ? `(${fmtMoney(h.estimate-h.paid)} of ${fmtMoney(h.estimate)} still to pay)` : `(${fmtMoney(h.estimate)} estimated, not paid yet)`)).join('')}
+          ${row('<strong>Net (cash)</strong>', `<strong>${sign(netCash)}</strong>`, '', '')}
+          ${b.studio_charge ? row('Studio use', `−${fmtMoney(b.studio_charge)}`, '(HWTC’s own space, not a bill)') : ''}
+          ${b.studio_charge ? row('<strong>Net including studio use</strong>', `<strong>${sign(netStudio)}</strong>`) : ''}
+        </div>
+        ${unpaidHard > 0.005 ? `<div class="text-xs mt-8" style="color:var(--amber)">${fmtMoney(unpaidHard)} of license/venue hasn’t been paid yet. Once it is, Net (cash) will be about ${fmtMoney(netIfPaid)}.</div>` : ''}
+      </div></div>`;
+}
+
 async function renderRevenueTab() {
   const p = _currentProd;
   const canManage = ['admin','treasurer','president','resident_producer'].includes(currentUser.role) || p.i_am_producer || p.i_am_resident_producer;
@@ -3676,29 +3754,8 @@ async function renderRevenueTab() {
     const counted = entries.filter(r => !r.exclude_from_total);
     const totalExpected = counted.reduce((s,r) => s+r.expected, 0);
     const totalActual   = counted.reduce((s,r) => s+r.actual, 0);
-    const totalSpent    = p.total_spent || 0;
-    const netCost       = totalSpent - totalActual;
-
     tc.innerHTML = `
-      <!-- Summary bar -->
-      <div class="card mb-16">
-        <div class="card-body" style="display:grid;grid-template-columns:repeat(3,1fr);gap:0;text-align:center">
-          <div style="padding:12px;border-right:1px solid var(--border)">
-            <div class="text-xs text-muted mb-4">Total spend</div>
-            <div class="fw-600" style="font-size:18px;color:var(--red)">${fmtMoney(totalSpent)}</div>
-          </div>
-          <div style="padding:12px;border-right:1px solid var(--border)">
-            <div class="text-xs text-muted mb-4">Revenue received</div>
-            <div class="fw-600" style="font-size:18px;color:var(--green)">${fmtMoney(totalActual)}</div>
-            ${totalExpected > totalActual ? `<div class="text-xs text-muted">${fmtMoney(totalExpected)} projected</div>` : ''}
-          </div>
-          <div style="padding:12px">
-            <div class="text-xs text-muted mb-4">Net cost</div>
-            <div class="fw-600" style="font-size:18px;color:${netCost<0?'var(--green)':'var(--ink)'}">${fmtMoney(netCost)}</div>
-            ${netCost < 0 ? '<div class="text-xs" style="color:var(--green)">surplus</div>' : ''}
-          </div>
-        </div>
-      </div>
+      ${showBottomLine(p, totalActual, totalExpected)}
 
       ${forecast && forecast.forecasted_revenue !== null ? `
       <div class="card mb-16"><div class="card-body">
@@ -3935,7 +3992,7 @@ async function removeRoleCallLink(pid) {
 
 function showAddDeptModal() {
   const p = _currentProd;
-  const deptTotal = p.budgets.reduce((s,b)=>s+b.total_amount,0);
+  const deptTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
   const unallocated = round2((p.total_budget||0) - (p.hard_costs_total||0) - deptTotal);
   const html = `
     <div class="modal-header"><span class="modal-title">Add department</span><button class="modal-close" onclick="closeModal()">×</button></div>
@@ -6990,19 +7047,6 @@ async function showAddPaymentModal() {
   showModal(html);
 }
 
-// How a program pays its instructor (matches RoleCall's payroll report)
-function pmRateLabel(p) {
-  const own = p.own_student_rate != null;
-  if (p.pay_rate_type === 'percent') return `${p.pay_rate_amount}% of what students paid${own ? ` \u00b7 own students ${p.own_student_rate}%` : ''}`;
-  if (p.pay_rate_type === 'per_class') return `${fmtMoney(p.pay_rate_amount)}/class${own ? ` \u00b7 own students ${fmtMoney(p.own_student_rate)}` : ''}`;
-  return `${fmtMoney(p.pay_rate_amount)}/hr${own ? ` \u00b7 own students ${fmtMoney(p.own_student_rate)}/hr` : ''} \u00b7 each class's own length`;
-}
-function pmEventBasis(p, e) {
-  if (p.pay_rate_type === 'percent') return `${e.rate_used}% of ${fmtMoney(e.revenue || 0)} paid`;
-  if (p.pay_rate_type === 'per_class') return `${fmtMoney(e.rate_used)} per class`;
-  return `${e.session_hours}h \u00d7 ${fmtMoney(e.rate_used)}/hr`;
-}
-
 function renderPayableEventsPicker(payable) {
   if (!payable.linked) {
     return `<div class="form-group" style="margin-top:8px"><div class="td-muted" style="font-size:13px">Not linked to a RoleCall instructor — link this contractor to a volunteer in RoleCall to pay against specific classes.</div></div>`;
@@ -7027,18 +7071,18 @@ function renderPayableEventsPicker(payable) {
         <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
             <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-            <span class="td-muted" style="font-size:12px">${pmRateLabel(p)}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
+            <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session`}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
           </div>
           ${p.events.map(e => {
             const locked = e.already_paid || !e.has_logged_hours;
             return `
             <label style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;${locked ? 'opacity:0.55' : 'cursor:pointer'}">
               <input type="checkbox" class="pm-event-cb" data-event-id="${e.id}" data-suggested-amount="${e.suggested_amount}" ${locked ? 'disabled' : ''} onchange="updateSuggestedPaymentTotal()">
-              <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}${e.students ? ' <span class="td-muted" style="font-size:11.5px">· ' + escHtmlBB(e.students) + '</span>' : ''}${e.own_student ? ' <span style="font-size:10.5px;font-weight:700;color:#7c3aed;background:#f3e8ff;border-radius:999px;padding:1px 7px">own student</span>' : ''}</span>
+              <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}</span>
               ${e.already_paid
                 ? '<span class="td-muted" style="font-size:11px">Paid</span>'
                 : (e.has_logged_hours
-                    ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(pmEventBasis(p, e))}">${fmtMoney(e.suggested_amount)}</span>`
+                    ? `<span class="td-muted" style="font-size:11px">${fmtMoney(e.suggested_amount)}</span>`
                     : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
             </label>`;
           }).join('')}
@@ -7092,18 +7136,18 @@ function renderEditableEventsPicker(payable) {
     <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
         <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-        <span class="td-muted" style="font-size:12px">${pmRateLabel(p)}</span>
+        <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session`}</span>
       </div>
       ${p.events.map(e => {
         const locked = e.already_paid || (!e.has_logged_hours && !e.linked_to_this_payment);
         return `
         <label style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;${locked ? 'opacity:0.55' : 'cursor:pointer'}">
           <input type="checkbox" class="pm-edit-event-cb" data-event-id="${e.id}" ${e.linked_to_this_payment ? 'checked' : ''} ${locked ? 'disabled' : ''}>
-          <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}${e.students ? ' <span class="td-muted" style="font-size:11.5px">· ' + escHtmlBB(e.students) + '</span>' : ''}${e.own_student ? ' <span style="font-size:10.5px;font-weight:700;color:#7c3aed;background:#f3e8ff;border-radius:999px;padding:1px 7px">own student</span>' : ''}</span>
+          <span style="flex:1">${escHtmlBB(e.name)} ${e.event_date ? '· ' + fmtDate(e.event_date) : ''}</span>
           ${e.already_paid
             ? '<span class="td-muted" style="font-size:11px">Paid on another payment</span>'
             : (e.has_logged_hours
-                ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(pmEventBasis(p, e))}">${fmtMoney(e.suggested_amount)}</span>`
+                ? `<span class="td-muted" style="font-size:11px">${fmtMoney(e.suggested_amount)}</span>`
                 : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
         </label>`;
       }).join('')}
