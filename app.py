@@ -6572,6 +6572,93 @@ def delete_contractor_bank_account(cid, bid):
 
 # ── Payments ─────────────────────────────────────────────────────────────────
 
+# ── Instructor pay per class — a straight port of RoleCall's
+# instructor_pay_for_event() so both apps always agree on what a session pays.
+# Keep these in step with RoleCall (app.py: _reg_student_key, _reg_net_cents,
+# instructor_pay_for_event).
+def _rc_reg_student_key(r):
+    if r.get('youth_id'):
+        return 'y:' + str(r['youth_id'])
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip().lower()
+    if r.get('registration_form_type') == 'adult' and not nm:
+        nm = (r.get('guardian_name') or '').strip().lower()
+    return 'n:' + (r.get('guardian_email') or '').strip().lower() + '|' + ' '.join(nm.split())
+
+def _rc_reg_student_name(r):
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip()
+    return nm or (r.get('guardian_name') or '').strip() or 'Student'
+
+def _rc_reg_net_cents(r):
+    if r.get('is_comped'):
+        return 0
+    paid = r.get('amount_paid_cents')
+    if paid is None:
+        paid = r.get('amount_paid') or 0
+    return max(0, int(paid or 0) + int(r.get('gift_cert_cents') or 0) - int(r.get('refund_amount_cents') or 0))
+
+def _rc_hours(start_time, end_time):
+    """RoleCall's _hours_between, plus AM/PM and seconds tolerance."""
+    sm, em = _pc_minutes(start_time), _pc_minutes(end_time)
+    if sm is None or em is None:
+        return 0.0
+    diff = em - sm
+    if diff < 0:
+        diff += 24 * 60
+    return diff / 60.0
+
+def rc_instructor_pay_for_event(conn, prog, ev, own_keys, cache):
+    rate_type = prog.get('pay_rate_type') or 'hourly'
+    rate = float(prog.get('pay_rate_amount') or 0)
+    own_rate = prog.get('own_student_rate')
+    own_rate = float(own_rate) if own_rate not in (None, '') else None
+    hours = _rc_hours(ev.get('start_time') or '', ev.get('end_time') or '') \
+        or _rc_hours(prog.get('meeting_start_time') or '', prog.get('meeting_end_time') or '')
+    if 'regs' not in cache:
+        cache['regs'] = [dict(r) for r in conn.execute("""SELECT id, youth_id, child_first_name, child_last_name, guardian_name, guardian_email,
+            registration_form_type, session_ids, amount_paid_cents, amount_paid, gift_cert_cents, refund_amount_cents, is_comped, status
+            FROM program_registrations WHERE program_id=%s AND status NOT IN ('cancelled','waitlisted','pending_payment')""",
+            (prog['id'],)).fetchall()]
+        row = conn.execute("""SELECT COUNT(*) AS n FROM events WHERE program_id=%s
+            AND COALESCE(status,'active') != 'cancelled'""", (prog['id'],)).fetchone()
+        cache['n_events'] = (row['n'] if row else 0) or 1
+    students = []
+    sid = ev.get('linked_session_id')
+    for r in cache['regs']:
+        try:
+            sids = json.loads(r.get('session_ids') or '[]') or []
+        except Exception:
+            sids = []
+        if sid:
+            if sid not in sids:
+                continue
+            share = _rc_reg_net_cents(r) / max(1, len(sids))
+        else:
+            if sids:
+                continue
+            share = _rc_reg_net_cents(r) / max(1, int(cache['n_events']))
+        students.append((_rc_reg_student_name(r), _rc_reg_student_key(r) in own_keys, share))
+    revenue = sum(x[2] for x in students)
+    own_any = bool(sid) and any(x[1] for x in students)
+    if rate_type == 'percent':
+        amount = sum(x[2] * ((own_rate if (x[1] and own_rate is not None) else rate) / 100.0) for x in students) / 100.0
+        used = own_rate if (own_any and own_rate is not None and all(x[1] for x in students)) else rate
+    else:
+        used = own_rate if (own_any and own_rate is not None) else rate
+        amount = used if rate_type == 'per_class' else used * hours
+    breakdown = []
+    for x in students:
+        if rate_type == 'percent':
+            r_ = own_rate if (x[1] and own_rate is not None) else rate
+            amt = x[2] * r_ / 100.0 / 100.0
+        else:
+            r_ = used
+            amt = amount / len(students)
+        breakdown.append({'name': x[0], 'own': bool(x[1] and own_rate is not None), 'rate': r_,
+                          'amount': round(amt, 2), 'revenue': round(x[2] / 100.0, 2)})
+    return {'amount': round(amount, 2), 'rate_type': rate_type, 'rate': used, 'hours': round(hours, 2),
+            'revenue': round(revenue / 100.0, 2), 'breakdown': breakdown,
+            'own_student': any(x[1] for x in students) and own_rate is not None}
+
 @app.route('/api/contractors/<int:cid>/payable-events', methods=['GET'])
 def get_contractor_payable_events(cid):
     """Pulls the RoleCall volunteer linked to this contractor and shows their
@@ -6594,7 +6681,7 @@ def get_contractor_payable_events(cid):
     if not vol:
         conn.close()
         return jsonify({'linked': False, 'programs': []})
-    programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount,
+    programs = conn.execute('''SELECT id, name, instructor_expected_pay, pay_rate_type, pay_rate_amount, own_student_rate,
         meeting_start_time, meeting_end_time FROM youth_programs
         WHERE instructor_id=%s AND is_paid_instruction=TRUE ORDER BY start_date DESC NULLS LAST''',
         (vol['id'],)).fetchall()
@@ -6612,8 +6699,12 @@ def get_contractor_payable_events(cid):
             suggested_per_session = pay_rate_amount
         else:
             suggested_per_session = round(pay_rate_amount * session_hours, 2)
-        events = conn.execute('''SELECT id, name, event_date, start_time, end_time FROM events
+        events = conn.execute('''SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
             WHERE program_id=%s ORDER BY event_date''', (p['id'],)).fetchall()
+        p = dict(p)
+        own_keys = {r['student_key'] for r in conn.execute(
+            'SELECT student_key FROM program_own_students WHERE program_id=%s', (p['id'],)).fetchall()}
+        pay_cache = {}
         events = [dict(e) for e in events]
         # Registered class sessions don't always get a real `events` row —
         # RoleCall only creates one when someone confirms it for hour-logging/
@@ -6635,10 +6726,6 @@ def get_contractor_payable_events(cid):
         for s in sessions:
             events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True})
         events.sort(key=lambda e: e['event_date'] or '')
-        expected_pay = float(p['instructor_expected_pay'] or 0)
-        # No per-unit rate set, but a flat expected pay for the course: split it
-        # evenly across the course's sessions.
-        flat_per_session = round(expected_pay / len(events), 2) if (pay_rate_amount <= 0 and expected_pay > 0 and events) else 0.0
         event_list = []
         for e in events:
             # Hard gate: a session is only payable once someone's logged paid-
@@ -6654,23 +6741,14 @@ def get_contractor_payable_events(cid):
                     (e['id'], vol['id'])).fetchone()
                 logged_hours = float(logged_row['t']) if logged_row else 0.0
             has_logged_hours = logged_hours > 0
-            # Work out this session's amount. Hourly length comes from the
-            # program's meeting time, then the event's own start/end, then the
-            # hours actually logged — older programs often have no meeting time.
-            amount_basis = ''
-            if pay_rate_amount > 0 and pay_rate_type == 'per_class':
-                amount = pay_rate_amount; amount_basis = 'per class'
-            elif pay_rate_amount > 0:
-                hrs = session_hours or _pc_hours_between(e.get('start_time') or '', e.get('end_time') or '')
-                src = 'scheduled'
-                if not hrs and logged_hours:
-                    hrs = logged_hours; src = 'logged'
-                amount = round(pay_rate_amount * hrs, 2)
-                amount_basis = ('%sh %s' % (round(hrs, 2), src)) if hrs else 'no session length'
-            elif flat_per_session:
-                amount = flat_per_session; amount_basis = 'expected pay \u00f7 %d sessions' % len(events)
+            # Same calculation RoleCall uses (hourly / per class / percent of
+            # what the students paid, with the own-student rate where flagged).
+            if e.get('is_synthetic'):
+                pay = {'amount': 0.0, 'rate_type': pay_rate_type, 'rate': pay_rate_amount, 'hours': 0,
+                       'revenue': 0, 'breakdown': [], 'own_student': False}
             else:
-                amount = 0.0; amount_basis = 'no pay rate'
+                pay = rc_instructor_pay_for_event(conn, p, e, own_keys, pay_cache)
+            amount = pay['amount']
             paid_q = '''SELECT cp.amount FROM bb_contractor_payment_events cpe
                 JOIN bb_contractor_payments cp ON cp.id = cpe.payment_id
                 WHERE cpe.rolecall_event_id=%s AND cp.status != 'void\''''
@@ -6684,7 +6762,7 @@ def get_contractor_payable_events(cid):
                 'id': e['id'], 'name': e['name'], 'event_date': e['event_date'],
                 'session_hours': round(session_hours, 2),
                 'suggested_amount': amount,
-                'amount_basis': amount_basis,
+                'pay': pay,
                 'already_paid': bool(paid_row),
                 'has_logged_hours': has_logged_hours,
                 'logged_hours': round(logged_hours, 2),
@@ -6696,6 +6774,7 @@ def get_contractor_payable_events(cid):
             'expected_pay': float(p['instructor_expected_pay'] or 0),
             'pay_rate_type': pay_rate_type,
             'pay_rate_amount': pay_rate_amount,
+            'own_student_rate': (float(p['own_student_rate']) if p.get('own_student_rate') not in (None, '') else None),
             'session_hours': round(session_hours, 2),
             'suggested_per_session': suggested_per_session,
             'events': event_list,
