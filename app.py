@@ -704,6 +704,8 @@ def init_db():
         ("bb_productions",       "rehearsal_weekly_hours",     "REAL DEFAULT 0"),
         ("bb_productions",       "expected_sell_through",      "REAL"),
         ("bb_productions",       "ticket_estimate_basis",      "TEXT"),
+        ("bb_productions",       "est_program_ads",            "REAL DEFAULT 0"),
+        ("bb_productions",       "est_sponsorships",           "REAL DEFAULT 0"),
         ("bb_productions",       "studio_charge",              "REAL DEFAULT 0"),
         ("bb_productions",       "hard_costs_locked",          "INTEGER DEFAULT 0"),
         ("bb_productions",       "hard_costs_total",           "REAL DEFAULT 0"),
@@ -3877,17 +3879,19 @@ def past_revenue_history(conn, prod, limit=3):
     shows = []
     for c in comparable_shows(conn, prod.get('category'), prod['id']):
         rv = _revenue_by_kind(conn, c['id'])
-        if not rv['tickets'] and not rv['concessions']:
+        if not rv['tickets'] and not rv['concessions'] and not rv['program_ads']:
             continue
         shows.append({'id': c['id'], 'name': c['name'], 'season': c['season'], **rv})
         if len(shows) >= limit:
             break
     tix = [x['tickets'] for x in shows if x['tickets']]
     conc = [x['concessions'] for x in shows if x['concessions']]
+    ads = [x['program_ads'] for x in shows if x['program_ads']]
     return {'shows': shows,
             'avg_tickets': round(sum(tix) / len(tix), 2) if tix else None,
             'avg_concessions': round(sum(conc) / len(conc), 2) if conc else None,
-            'tickets_based_on': len(tix), 'concessions_based_on': len(conc)}
+            'avg_program_ads': round(sum(ads) / len(ads), 2) if ads else None,
+            'tickets_based_on': len(tix), 'concessions_based_on': len(conc), 'program_ads_based_on': len(ads)}
 
 def _historical_department_mix(conn, category, exclude_pid):
     """Averages each comparable same-category show's own department mix (as
@@ -4489,10 +4493,12 @@ def set_hard_costs(pid):
     venue_rate = float(d.get('venue_rate', prod.get('venue_rate') or 0))
     est_concessions = float(d.get('est_concessions', prod.get('est_concessions') or 0))
     est_enrollment = float(d.get('est_enrollment', prod.get('est_enrollment') or 0))
+    est_program_ads = float(d.get('est_program_ads', prod.get('est_program_ads') or 0) or 0)
+    est_sponsorships = float(d.get('est_sponsorships', prod.get('est_sponsorships') or 0) or 0)
     hard_costs_total = round(license_cost + venue_rate + (prod.get('studio_charge') or 0), 2)
     conn.execute('''UPDATE bb_productions SET license_cost=%s, venue_rate=%s, est_concessions=%s,
-        est_enrollment=%s, hard_costs_total=%s WHERE id=%s''',
-        (license_cost, venue_rate, est_concessions, est_enrollment, hard_costs_total, pid))
+        est_enrollment=%s, est_program_ads=%s, est_sponsorships=%s, hard_costs_total=%s WHERE id=%s''',
+        (license_cost, venue_rate, est_concessions, est_enrollment, est_program_ads, est_sponsorships, hard_costs_total, pid))
     if prod.get('board_approved'):
         ensure_hard_cost_budgets(conn, dict(prod, license_cost=license_cost, venue_rate=venue_rate))
     conn.commit(); conn.close()
@@ -5400,7 +5406,8 @@ def get_suggested_total_budget(pid):
         ticket_estimate = sell_estimate
     else:
         ticket_estimate = full_house
-    revenue_estimate = (ticket_estimate or 0) + (prod.get('est_concessions') or 0)
+    revenue_estimate = (ticket_estimate or 0) + (prod.get('est_concessions') or 0) \
+        + (prod.get('est_program_ads') or 0) + (prod.get('est_sponsorships') or 0)
     if _is_rising_stars_category(category):
         rc_line = rolecall_revenue_line(conn, pid)
         if rc_line and rc_line.get('available', True):
