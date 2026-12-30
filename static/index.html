@@ -3889,11 +3889,14 @@ function drawBudgetReality() {
   el.innerHTML = line + `
     <div class="mt-12" style="border:1px solid var(--border);border-radius:8px;padding:12px">
       <div class="text-sm fw-600 mb-4">Budget planner</div>
-      <div class="text-xs text-muted mb-8">Drag to how many paid tickets you think you'll sell. It shows the most you can budget and still break even${g.includeStudio ? '' : ' in cash'}.</div>
+      <div class="text-xs text-muted mb-8">Drag to how many paid tickets you think you'll sell, and set the profit you want the show to make. It shows the most you can budget and still hit that${g.includeStudio ? '' : ' (cash)'}.</div>
       <div class="flex flex-center gap-8 mb-4"><span class="text-sm">Paid tickets: <strong id="bp-tix-label"></strong></span></div>
       <input type="range" id="bp-tix" min="0" max="${d.capacity}" step="5" value="${window._bp.tickets}" style="width:100%" oninput="window._bp.tickets=+this.value;drawBudgetPlanner()">
       <div class="flex text-xs text-muted" style="justify-content:space-between"><span>0</span>${expT ? `<span>expected ≈ ${expT.toLocaleString()}</span>` : ''}<span>sell-out ${d.capacity.toLocaleString()}</span></div>
-      <div class="flex flex-center gap-6 mt-8 text-sm">Keep <input type="number" id="bp-cush" class="form-input" style="width:100px;padding:3px 6px" min="0" step="100" value="${window._bp.cushion}" oninput="window._bp.cushion=parseFloat(this.value)||0;drawBudgetPlanner()"> to spare</div>
+      <div class="flex flex-center gap-8 mt-12 text-sm">Profit goal: <strong id="bp-cush-label"></strong>
+        <input type="number" id="bp-cush" class="form-input" style="width:100px;padding:3px 6px" min="0" step="100" value="${window._bp.cushion}" oninput="window._bp.cushion=Math.max(0,parseFloat(this.value)||0);const r=document.getElementById('bp-cush-range');if(r)r.value=window._bp.cushion;drawBudgetPlanner()"></div>
+      <input type="range" id="bp-cush-range" min="0" max="10000" step="250" value="${window._bp.cushion}" style="width:100%" oninput="window._bp.cushion=+this.value;document.getElementById('bp-cush').value=this.value;drawBudgetPlanner()">
+      <div class="flex text-xs text-muted" style="justify-content:space-between"><span>break even</span><span>$10,000</span></div>
       <div id="bp-out" class="mt-8"></div>
     </div>`;
   drawBudgetPlanner();
@@ -3916,18 +3919,23 @@ function drawBudgetPlanner() {
   const lbl = document.getElementById('bp-tix-label');
   if (lbl) lbl.textContent = `${bp.tickets.toLocaleString()} (${Math.round(bp.tickets/d.capacity*100)}% of the house${d.performances ? `, about ${Math.round(bp.tickets/d.performances)} per performance` : ''})`;
   const inp = baTotalInput();
+  const cl = document.getElementById('bp-cush-label'); if (cl) cl.textContent = bp.cushion ? fmtMoney(bp.cushion) : 'just break even';
+  // Profit or loss at the total currently being looked at, at this many tickets
+  const curTotal = (inp && parseFloat(inp.value)) || g.p.total_budget || g.p.budget_requested_total || 0;
+  const profitAtCur = curTotal ? c.income + c.studioOff - curTotal : null;
   const row = (label, amt, note, bold) => `<tr><td class="text-xs" style="padding:2px 0">${label}${note?` <span class="text-muted">${note}</span>`:''}</td><td class="text-xs" style="text-align:right;${bold?'font-weight:700':''}">${amt}</td></tr>`;
   el.innerHTML = `<table style="width:100%;max-width:480px">
       ${row('Ticket sales', fmtMoney(c.tickets), `${bp.tickets.toLocaleString()} × ${fmtMoney(c.net)} after fees`)}
       ${row('Other income', fmtMoney(g.other), escHtmlBB(g.otherLabel))}
       ${c.studioOff ? row('Studio use', '+' + fmtMoney(c.studioOff), "HWTC's own space, not a cash cost") : ''}
-      ${bp.cushion ? row('Kept to spare', '−' + fmtMoney(bp.cushion)) : ''}
+      ${bp.cushion ? row('Profit goal', '−' + fmtMoney(bp.cushion)) : ''}
       <tr><td colspan="2" style="border-top:1px solid var(--border)"></td></tr>
-      ${row('Most you can budget', fmtMoney(c.maxTotal), '', true)}
+      ${row(bp.cushion ? `Most you can budget and make ${fmtMoney(bp.cushion)}` : 'Most you can budget and break even', fmtMoney(c.maxTotal), '', true)}
       ${row('&nbsp;&nbsp;Hard costs', '−' + fmtMoney(c.hard), `license ${fmtMoney(g.p.license_cost||0)}, venue ${fmtMoney(g.p.venue_rate||0)}, studio ${fmtMoney(g.p.studio_charge||0)}`)}
       ${row('&nbsp;&nbsp;Left for departments', `<span style="color:${c.depts<0?'var(--red)':'inherit'}">${fmtMoney(c.depts)}</span>`, '', true)}
     </table>
     ${c.depts < 0 ? `<div class="text-xs mt-4" style="color:var(--red)">At this many tickets, sales don't even cover the hard costs.</div>` : ''}
+    ${profitAtCur != null ? `<div class="text-sm mt-8" style="padding:6px 10px;border-radius:6px;background:${profitAtCur>=0?'var(--green-bg)':'#fee2e2'}">With a <strong>${fmtMoney(curTotal)}</strong> total and ${bp.tickets.toLocaleString()} tickets, the show would <strong style="color:${profitAtCur>=0?'var(--green)':'var(--red)'}">${profitAtCur>=0?'make':'lose'} ${fmtMoney(Math.abs(profitAtCur))}</strong>${g.includeStudio?'':' in cash'}.</div>` : ''}
     ${inp && !inp.disabled ? `<button class="btn btn-outline btn-sm mt-8" onclick="useMaxBudget()">Use ${fmtMoney(c.maxTotal)} as the total</button>` : ''}`;
 }
 function useMaxBudget() {
