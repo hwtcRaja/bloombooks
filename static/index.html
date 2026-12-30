@@ -7201,6 +7201,7 @@ function renderPayableEventsPicker(payable) {
   const payableNow = allEvents.filter(e => !e.already_paid && e.has_logged_hours);
   const awaitingHours = allEvents.filter(e => !e.already_paid && !e.has_logged_hours);
   const totalPayable = payableNow.reduce((s, e) => s + (e.suggested_amount || 0), 0);
+  const zeroAmount = payableNow.filter(e => !(e.suggested_amount > 0));
   return `
     <div class="form-group" style="margin-top:8px">
       <label class="form-label">Apply to specific classes <span class="td-muted" style="font-weight:400">(a session is only payable once paid-instruction hours are logged for it in RoleCall \u2014 that's what confirms it happened)</span></label>
@@ -7208,13 +7209,14 @@ function renderPayableEventsPicker(payable) {
         <div style="display:flex;justify-content:space-between;align-items:center;background:#f8fafc;border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:10px">
           <span style="font-size:13px"><strong>${payableNow.length}</strong> session${payableNow.length!==1?'s':''} with hours logged, unpaid \u2014 <strong>${fmtMoney(totalPayable)}</strong></span>
           <button type="button" class="btn btn-outline btn-sm" onclick="selectAllUnpaidSessions()">Select all</button>
-        </div>` : `<div class="td-muted" style="font-size:13px;margin-bottom:10px">Nothing with hours logged is waiting on payment right now.</div>`}
+        </div>
+        ${zeroAmount.length ? `<div style="font-size:12px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:10px">${zeroAmount.length} session${zeroAmount.length!==1?'s':''} can't be priced: the course has no pay rate (or expected pay) set in RoleCall. Set it on the course in RoleCall, or type the amount in yourself.</div>` : ''}` : `<div class="td-muted" style="font-size:13px;margin-bottom:10px">Nothing with hours logged is waiting on payment right now.</div>`}
       ${awaitingHours.length ? `<div class="td-muted" style="font-size:12px;margin-bottom:10px">${awaitingHours.length} more session${awaitingHours.length!==1?'s':''} scheduled but not yet payable \u2014 hours haven't been logged for them yet.</div>` : ''}
       ${payable.programs.map(p => `
         <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
             <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-            <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session`}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
+            <span class="td-muted" style="font-size:12px">${!(p.pay_rate_amount > 0) ? (p.expected_pay > 0 ? `${fmtMoney(p.expected_pay)} expected, split across sessions` : '<span style="color:#b45309">No pay rate set in RoleCall</span>') : p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : (p.session_hours > 0 ? `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 hours per session`)}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
           </div>
           ${p.events.map(e => {
             const locked = e.already_paid || !e.has_logged_hours;
@@ -7225,7 +7227,9 @@ function renderPayableEventsPicker(payable) {
               ${e.already_paid
                 ? '<span class="td-muted" style="font-size:11px">Paid</span>'
                 : (e.has_logged_hours
-                    ? `<span class="td-muted" style="font-size:11px">${fmtMoney(e.suggested_amount)}</span>`
+                    ? (e.suggested_amount > 0
+                        ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(e.amount_basis||'')}">${fmtMoney(e.suggested_amount)}${e.amount_basis && e.amount_basis.indexOf('logged')>=0 ? ` <span style="opacity:.7">(${escHtmlBB(e.amount_basis)})</span>` : ''}</span>`
+                        : `<span style="font-size:11px;color:#b45309">${e.logged_hours}h logged · no rate</span>`)
                     : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
             </label>`;
           }).join('')}
