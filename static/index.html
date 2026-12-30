@@ -7190,6 +7190,18 @@ async function showAddPaymentModal() {
   showModal(html);
 }
 
+function payBasisText(pay) {
+  if (!pay) return '';
+  if (pay.rate_type === 'percent') {
+    const b = pay.breakdown || [];
+    if (b.length === 1) return `${b[0].rate}% of ${fmtMoney(b[0].revenue)} (${b[0].name})`;
+    const rates = [...new Set(b.map(x => x.rate))];
+    return `${rates.length===1 ? rates[0]+'%' : rates.join('/')+'%'} of ${fmtMoney(pay.revenue)} from ${b.length} students`;
+  }
+  if (pay.rate_type === 'per_class') return `flat ${fmtMoney(pay.rate)}`;
+  return `${pay.hours}h × ${fmtMoney(pay.rate)}`;
+}
+
 function renderPayableEventsPicker(payable) {
   if (!payable.linked) {
     return `<div class="form-group" style="margin-top:8px"><div class="td-muted" style="font-size:13px">Not linked to a RoleCall instructor — link this contractor to a volunteer in RoleCall to pay against specific classes.</div></div>`;
@@ -7201,7 +7213,7 @@ function renderPayableEventsPicker(payable) {
   const payableNow = allEvents.filter(e => !e.already_paid && e.has_logged_hours);
   const awaitingHours = allEvents.filter(e => !e.already_paid && !e.has_logged_hours);
   const totalPayable = payableNow.reduce((s, e) => s + (e.suggested_amount || 0), 0);
-  const zeroAmount = payableNow.filter(e => !(e.suggested_amount > 0));
+  const zeroAmount = payableNow.filter(e => !(e.suggested_amount > 0) && !(e.pay && e.pay.rate_type==='percent'));
   return `
     <div class="form-group" style="margin-top:8px">
       <label class="form-label">Apply to specific classes <span class="td-muted" style="font-weight:400">(a session is only payable once paid-instruction hours are logged for it in RoleCall \u2014 that's what confirms it happened)</span></label>
@@ -7216,7 +7228,7 @@ function renderPayableEventsPicker(payable) {
         <div style="border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
             <span style="font-weight:600;font-size:13px">${escHtmlBB(p.program_name)}</span>
-            <span class="td-muted" style="font-size:12px">${!(p.pay_rate_amount > 0) ? (p.expected_pay > 0 ? `${fmtMoney(p.expected_pay)} expected, split across sessions` : '<span style="color:#b45309">No pay rate set in RoleCall</span>') : p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : (p.session_hours > 0 ? `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 ${p.session_hours}h = ${fmtMoney(p.suggested_per_session)}/session` : `${fmtMoney(p.pay_rate_amount)}/hr \u00d7 hours per session`)}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
+            <span class="td-muted" style="font-size:12px">${p.pay_rate_type==='percent' ? `${p.pay_rate_amount}% of what students paid${p.own_student_rate!=null ? ` · ${p.own_student_rate}% for own students` : ''}` : !(p.pay_rate_amount > 0) ? '<span style="color:#b45309">No pay rate set in RoleCall</span>' : p.pay_rate_type==='per_class' ? `${fmtMoney(p.pay_rate_amount)}/class` : `${fmtMoney(p.pay_rate_amount)}/hr`}${p.fully_paid ? ' · <span style="color:#166534;font-weight:600">All sessions paid</span>' : ''}</span>
           </div>
           ${p.events.map(e => {
             const locked = e.already_paid || !e.has_logged_hours;
@@ -7228,8 +7240,8 @@ function renderPayableEventsPicker(payable) {
                 ? '<span class="td-muted" style="font-size:11px">Paid</span>'
                 : (e.has_logged_hours
                     ? (e.suggested_amount > 0
-                        ? `<span class="td-muted" style="font-size:11px" title="${escHtmlBB(e.amount_basis||'')}">${fmtMoney(e.suggested_amount)}${e.amount_basis && e.amount_basis.indexOf('logged')>=0 ? ` <span style="opacity:.7">(${escHtmlBB(e.amount_basis)})</span>` : ''}</span>`
-                        : `<span style="font-size:11px;color:#b45309">${e.logged_hours}h logged · no rate</span>`)
+                        ? `<span class="td-muted" style="font-size:11px;text-align:right" title="${escHtmlBB(payBasisText(e.pay))}">${fmtMoney(e.suggested_amount)} <span style="opacity:.75">· ${escHtmlBB(payBasisText(e.pay))}</span>${e.pay && e.pay.own_student ? ' <span style="color:#7c3aed;font-weight:600">· own student</span>' : ''}</span>`
+                        : `<span style="font-size:11px;color:#b45309">${e.pay && e.pay.rate_type==='percent' ? 'No paid students on this class' : 'No pay rate'}</span>`)
                     : `<span style="font-size:11px;color:#b45309">No hours logged</span>`)}
             </label>`;
           }).join('')}
