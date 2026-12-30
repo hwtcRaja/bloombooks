@@ -826,7 +826,12 @@ function statusBadge(status, isSAP) {
 
 function fmtDate(d) {
   if (!d) return '—';
-  return new Date(d).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'});
+  // A bare 'YYYY-MM-DD' is a calendar date, not a UTC instant — read it as
+  // local so it doesn't show a day early in US time zones.
+  const m = typeof d === 'string' && d.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const dt = m ? new Date(+m[1], +m[2]-1, +m[3]) : new Date(d);
+  if (isNaN(dt)) return String(d);
+  return dt.toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'});
 }
 
 function fmtMoney(n) {
@@ -2652,7 +2657,7 @@ async function showBuildFromRcProductionModal() {
         </div>
         <div class="text-xs mb-8" style="color:${hasSchedule?'var(--ink3)':'var(--red)'}">
           ${hasSchedule
-            ? `Rehearsals: ${it.rehearsal_sessions_per_week} event${it.rehearsal_sessions_per_week!==1?'s':''}/week on average (${it.rehearsal_weekly_hours} hrs/week)`
+            ? `Studio use: ${(it.studio_events||[]).length} events, ${it.studio_total_hours} hrs over ${it.rehearsal_weeks_computed} weeks (${it.rehearsal_weekly_hours} hrs/week) <a href="#" onclick="event.preventDefault();const b=document.getElementById('bfp-ev-${it.id}');b.style.display=b.style.display==='none'?'block':'none'">see events</a><div id="bfp-ev-${it.id}" style="display:none">${studioEventsHtml(it)}</div>`
             : `No events on this production's calendar yet — add its rehearsal/performance events in RoleCall before building, or the studio charge will come in at $0.`}
         </div>
         <div class="form-row">
@@ -2661,7 +2666,7 @@ async function showBuildFromRcProductionModal() {
           <div class="form-group"><label class="form-label">Category</label>
             <input type="text" id="bfp-category-${it.id}" class="form-input" placeholder="e.g. RS, MS"></div>
         </div>
-        <div class="form-group"><label class="form-label">Rehearsal weeks <span class="text-xs text-muted">${it.rehearsal_weeks_computed?'(from the rehearsal schedule\u2019s date range \u2014 adjust if needed)':'(no date range on the schedule yet, so this is a guess \u2014 set one)'}</span></label>
+        <div class="form-group"><label class="form-label">Rehearsal weeks <span class="text-xs text-muted">${it.rehearsal_weeks_computed?'(weeks on the RoleCall calendar with studio events \u2014 adjust if needed)':'(no date range on the schedule yet, so this is a guess \u2014 set one)'}</span></label>
           <input type="number" id="bfp-weeks-${it.id}" class="form-input" value="${computedWeeks}" step="1" min="1"></div>
         <button class="btn btn-primary btn-sm" onclick="doBuildFromRcProduction('${it.id}')">Build this show</button>
       </div></div>`;
@@ -3016,8 +3021,12 @@ async function renderBudgetApprovalTab() {
           <div class="form-group"><label class="form-label">Weeks</label>
             <input type="number" id="ba-weeks" class="form-input" value="${p.rehearsal_weeks||0}" step="1" min="0" ${locked||status==='pending_approval'?'disabled':''}></div>
         </div>
-        ${!locked && status!=='pending_approval' ? `<button class="btn btn-outline btn-sm" onclick="recalcStudioCharge(${p.id})">Recalculate charge</button>` : ''}
-        <div class="text-sm mt-8">Studio charge: <span class="fw-600">${fmtMoney(p.studio_charge||0)}</span></div>
+        <div class="flex gap-8 flex-wrap">
+          ${!locked && status!=='pending_approval' ? `<button class="btn btn-outline btn-sm" onclick="recalcStudioCharge(${p.id})">Recalculate charge</button>` : ''}
+          ${p.source_rc_production_id ? `<button class="btn btn-outline btn-sm" onclick="showStudioEvents(${p.id}, ${!locked && status!=='pending_approval'})">${!locked && status!=='pending_approval' ? 'Pull from RoleCall calendar' : 'See what\u2019s counted'}</button>` : ''}
+        </div>
+        <div class="text-sm mt-8">Studio charge: <span class="fw-600">${fmtMoney(p.studio_charge||0)}</span> <span class="text-xs text-muted">(${p.rehearsal_weekly_hours||0} hrs/week \u00d7 ${p.rehearsal_weeks||0} weeks = ${Math.round((p.rehearsal_weekly_hours||0)*(p.rehearsal_weeks||0)*100)/100} hrs)</span></div>
+        <div id="ba-studio-events"></div>
       </div></div>
 
     <div class="card mb-16"><div class="card-header"><span class="card-title">Hard costs</span></div>
@@ -3047,9 +3056,11 @@ async function renderBudgetApprovalTab() {
               : `<div class="form-input" style="background:var(--bg-subtle,#f8f8f8);display:flex;align-items:center;justify-content:space-between;color:var(--ink3)">Not linked to RoleCall <a href="#" onclick="event.preventDefault();showRoleCallLinkModal(${p.id})" style="margin-left:8px">Link now</a></div>`}
           </div>
         </div>
-        <div class="text-xs text-muted mb-8">Estimated ticket sales (from RoleCall): <span class="fw-600">${fmtMoney(p.est_ticket_sales||0)}</span></div>
+        <div class="text-xs text-muted mb-8">Estimated ticket sales (from RoleCall): <span class="fw-600">${fmtMoney(p.est_ticket_sales||0)}</span> · <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
         ${!locked && status!=='pending_approval' ? `<button class="btn btn-outline btn-sm" onclick="saveHardCosts(${p.id})">Save</button>` : (locked ? `<div class="text-xs text-muted">Locked (board-approved).</div>` : `<div class="text-xs text-muted">Locked while approval is pending.</div>`)}
       </div></div>
+
+    <div id="tg-box-ba"></div>
 
     <div class="card mb-16"><div class="card-header"><span class="card-title">Total budget &amp; approval</span></div>
       <div class="card-body">
@@ -3119,6 +3130,7 @@ async function renderBudgetApprovalTab() {
       <div class="card-body" id="conc-body"><div class="text-xs text-muted">Loading…</div></div></div>`;
 
   loadConcessionsEstimator(p.id);
+  loadTicketGoal(p, 'tg-box-ba');
   if (approved) { _allocRows = []; renderAllocRows(); }
   else if (status==='draft' || status==='sent_back' || status==='pending_approval') { loadSuggestedTotalBudgetHint(p.id); }
   if (!locked && status!=='pending_approval') loadSuggestedConcessionsHint(p.id);
@@ -3541,6 +3553,140 @@ async function doSendBackBudget(pid) {
   } catch(e) { toast(e.message, 'error'); }
 }
 
+
+// ── Ticket goal: break-even and "how many to make $X" slider ────────────────
+// Costs come from the show's budget (or what's committed, if higher), other
+// revenue from the non-ticket lines on the Revenue tab, ticket prices and
+// house size from RoleCall ticketing.
+const TICKET_SOURCES = /^(ticket sales|ticket service fees|square processing fees|ticket checkout donations)/i;
+function otherRevenueFromEntries(entries) {
+  return (entries||[]).filter(r => !r.exclude_from_total && !TICKET_SOURCES.test(r.source||''))
+    .reduce((s, r) => s + Math.max(r.expected||0, r.actual||0), 0);
+}
+
+async function loadTicketGoal(p, boxId, entries) {
+  const box = document.getElementById(boxId); if (!box) return;
+  try {
+    const [d, ents] = await Promise.all([
+      api('GET', `/productions/${p.id}/ticket-goal`),
+      entries ? Promise.resolve(entries) : api('GET', `/productions/${p.id}/revenue`).catch(() => [])
+    ]);
+    const t = prodTotals(p);
+    const planned = Math.max(t.totalBudget, t.totalSpent + t.pending);
+    const paidTypes = (d.ticket_types||[]).filter(x => x.price > 0);
+    const typeAvg = paidTypes.length ? paidTypes.reduce((s,x)=>s+x.price,0)/paidTypes.length : 0;
+    window._tg = {
+      boxId, d, planned, studio: p.studio_charge || 0, other: otherRevenueFromEntries(ents),
+      includeStudio: false,
+      price: Math.round((d.avg_sold_price || typeAvg || 0) * 100) / 100,
+      priceSource: d.avg_sold_price ? 'average of tickets sold so far' : (paidTypes.length ? 'average of the ticket prices set up' : ''),
+      goal: 0,
+    };
+    drawTicketGoal();
+  } catch(e) { box.innerHTML = ''; }
+}
+
+function tgCalc(g, goal) {
+  const net = g.price * (1 - (g.d.fee_rate || 0));
+  const costs = g.includeStudio ? g.planned : g.planned - g.studio;
+  const need = c => net > 0 ? Math.max(0, Math.ceil((costs + c - g.other) / net)) : null;
+  return {net, costs, need, be: need(0), maxProfit: g.d.capacity ? g.d.capacity * net + g.other - costs : null};
+}
+
+function drawTicketGoal() {
+  const g = window._tg; if (!g) return;
+  const box = document.getElementById(g.boxId); if (!box) return;
+  const d = g.d;
+  const c = tgCalc(g, 0);
+  const sliderMax = c.maxProfit != null && c.maxProfit > 0
+    ? Math.ceil(c.maxProfit / 100) * 100
+    : Math.max(1000, Math.ceil(c.costs / 1000) * 1000);
+  if (g.goal > sliderMax) g.goal = sliderMax;
+  const typeList = (d.ticket_types||[]).map(x => `${escHtmlBB(x.name)} ${x.price>0?fmtMoney(x.price):'free'}`).join(' · ');
+  box.innerHTML = `<div class="card mb-16"><div class="card-body">
+    <div class="text-xs text-muted fw-600 mb-4">TICKET GOAL</div>
+    <p class="text-xs text-muted mb-12">How many paid tickets this show needs to sell to break even, or to make a set amount. Drag the slider to pick a goal.</p>
+    <div class="flex gap-16 flex-wrap mb-12" style="align-items:flex-end">
+      <div><label class="form-label">Average ticket price</label>
+        <input type="number" class="form-input" style="width:120px" step="0.5" min="0" value="${g.price||''}" placeholder="0.00"
+          oninput="window._tg.price=parseFloat(this.value)||0;drawTicketGoalResult()"></div>
+      <label class="text-sm flex flex-center gap-4" style="cursor:pointer;padding-bottom:8px"><input type="checkbox" ${g.includeStudio?'checked':''}
+        onchange="window._tg.includeStudio=this.checked;drawTicketGoal()"> Include studio use (${fmtMoney(g.studio)})</label>
+    </div>
+    <div class="text-xs text-muted mb-12">
+      ${g.priceSource ? `Price is the ${g.priceSource}. ` : (d.linked ? 'No ticket prices set up in RoleCall yet, so enter an average. ' : 'Not linked to RoleCall, so enter an average price. ')}
+      ${typeList ? `Ticket types: ${typeList}. ` : ''}
+      ${d.fee_rate ? `Takes out ${(d.fee_rate*100).toFixed(1)}% for Square fees. ` : (d.charge_service_fee ? 'Buyers pay the Square fee at checkout. ' : '')}
+    </div>
+    <div class="mb-4"><label class="form-label">Goal: make <strong id="tg-goal-label">${fmtMoney(g.goal)}</strong> ${g.includeStudio?'after studio use':'in cash'}</label>
+      <input type="range" min="0" max="${sliderMax}" step="${sliderMax>5000?100:50}" value="${g.goal}" style="width:100%"
+        oninput="window._tg.goal=+this.value;drawTicketGoalResult()"></div>
+    <div class="flex text-xs text-muted mb-12" style="justify-content:space-between"><span>Break even</span><span>${c.maxProfit!=null?'Sell-out':''} ${fmtMoney(sliderMax)}</span></div>
+    <div id="tg-result"></div>
+  </div></div>`;
+  drawTicketGoalResult();
+}
+
+function drawTicketGoalResult() {
+  const g = window._tg; const el = document.getElementById('tg-result'); if (!g || !el) return;
+  const d = g.d, c = tgCalc(g, g.goal);
+  const lbl = document.getElementById('tg-goal-label'); if (lbl) lbl.textContent = fmtMoney(g.goal);
+  if (!(c.net > 0)) { el.innerHTML = '<div class="text-sm text-muted">Enter an average ticket price to see the numbers.</div>'; return; }
+  const need = c.need(g.goal), be = c.be, cap = d.capacity || 0, sold = d.paid_sold || 0;
+  const seatsForSale = cap ? Math.max(0, cap - (d.comps||0)) : 0;
+  const scale = Math.max(cap, need, sold, be, 1);
+  const pos = n => Math.min(100, n / scale * 100);
+  const perPerf = d.performances ? Math.ceil(need / d.performances) : null;
+  const toGo = Math.max(0, need - sold);
+  const over = cap && need > seatsForSale;
+  const atPct = f => cap ? fmtMoney(Math.round(cap*f) * c.net + g.other - c.costs) : null;
+  el.innerHTML = `
+    <div style="font-size:22px" class="fw-600">${need.toLocaleString()} paid tickets</div>
+    <div class="text-sm mb-12">
+      ${cap ? `${Math.round(need/cap*100)}% of the ${cap.toLocaleString()} seats` : 'House size not set in RoleCall'}${perPerf!=null && d.performances ? ` · about ${perPerf} per performance (${d.performances} performances)` : ''}
+      ${sold ? ` · ${sold.toLocaleString()} sold so far, <strong>${toGo.toLocaleString()} to go</strong>` : ''}
+    </div>
+    ${over ? `<div class="text-xs mb-12" style="color:var(--red)">That's more than the ${seatsForSale.toLocaleString()} seats left to sell${d.comps?` (after ${d.comps} comps)`:''}. Raise prices, cut costs, or lower the goal.</div>` : ''}
+    <div style="position:relative;height:22px;background:var(--cream2,#f1efe8);border-radius:6px;margin:8px 0 22px">
+      ${cap ? `<div style="position:absolute;left:0;top:0;bottom:0;width:${pos(cap)}%;border-right:2px solid var(--ink3,#888);border-radius:6px"></div>` : ''}
+      <div style="position:absolute;left:0;top:0;bottom:0;width:${pos(sold)}%;background:var(--green);opacity:.55;border-radius:6px"></div>
+      <div title="Break even" style="position:absolute;top:-4px;bottom:-4px;left:${pos(be)}%;border-left:2px dashed var(--amber)"></div>
+      <div title="Goal" style="position:absolute;top:-4px;bottom:-4px;left:${pos(need)}%;border-left:3px solid var(--teal)"></div>
+      <div class="text-xs" style="position:absolute;top:26px;left:${Math.min(pos(be),85)}%;color:var(--amber);white-space:nowrap">break even ${be.toLocaleString()}</div>
+    </div>
+    <div class="text-xs text-muted mb-8">
+      <span style="color:var(--green)">■</span> sold · <span style="color:var(--amber)">┆</span> break even · <span style="color:var(--teal)">┃</span> goal${cap ? ' · right edge = full house' : ''}
+    </div>
+    ${cap ? `<div class="text-xs mb-8">If you sell <strong>50%</strong> of the house: ${atPct(.5)} · <strong>75%</strong>: ${atPct(.75)} · <strong>sell out</strong>: ${atPct(1)}</div>` : ''}
+    <div class="text-xs text-muted">Costs ${fmtMoney(c.costs)} (${g.includeStudio ? 'budget incl. studio use' : 'budget, not counting studio use'}) − other revenue ${fmtMoney(g.other)} (concessions, ads, enrollment and other lines, not tickets) = ${fmtMoney(Math.max(0,c.costs-g.other))} for tickets to cover, at ${fmtMoney(c.net)} per ticket after fees.</div>`;
+}
+
+function studioEventsHtml(d) {
+  const ex = d.studio_excluded || {};
+  const exLabels = {cancelled:'cancelled', external:'marked external', offsite:'at another location', no_times:'counted but have no start/end time (0 hrs)'};
+  const exText = Object.keys(ex).map(k => `${ex[k]} ${exLabels[k]||k}`).join(' · ');
+  const rows = (d.studio_events||[]).map(e => `<tr><td class="text-xs">${e.date?fmtDate(e.date):''}</td><td class="text-xs">${escHtmlBB(e.name)}</td><td class="text-xs">${e.start&&e.end?`${e.start}\u2013${e.end}`:'<span style="color:#b45309">no times</span>'}</td><td class="text-xs" style="text-align:right">${e.hours}</td></tr>`).join('');
+  return `<div class="mt-12" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+    <div class="text-sm mb-8"><strong>${(d.studio_events||[]).length}</strong> studio events on the RoleCall calendar · <strong>${d.studio_total_hours}</strong> hrs total over <strong>${d.rehearsal_weeks_computed||0}</strong> weeks = <strong>${d.rehearsal_weekly_hours}</strong> hrs/week</div>
+    ${exText ? `<div class="text-xs text-muted mb-8">Left out or flagged: ${exText}</div>` : ''}
+    <div style="max-height:260px;overflow:auto"><table style="width:100%"><thead><tr><th class="text-xs" style="text-align:left">Date</th><th class="text-xs" style="text-align:left">Event</th><th class="text-xs" style="text-align:left">Time</th><th class="text-xs" style="text-align:right">Hrs</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="text-xs text-muted">No studio events found.</td></tr>'}</tbody></table></div>
+  </div>`;
+}
+
+async function showStudioEvents(pid, canApply) {
+  const box = document.getElementById('ba-studio-events');
+  box.innerHTML = '<div class="text-xs text-muted mt-8">Reading the RoleCall calendar\u2026</div>';
+  try {
+    const d = await api('GET', `/productions/${pid}/rc-studio-schedule`);
+    if (!d.linked) { box.innerHTML = '<div class="text-xs text-muted mt-8">Not linked to a RoleCall production.</div>'; return; }
+    if (canApply) {
+      document.getElementById('ba-weekly-hrs').value = d.rehearsal_weekly_hours || 0;
+      document.getElementById('ba-weeks').value = d.rehearsal_weeks_computed || 0;
+    }
+    box.innerHTML = studioEventsHtml(d) + (canApply ? '<div class="text-xs mt-8" style="color:var(--amber)">Hours and weeks filled in from the calendar \u2014 click <strong>Recalculate charge</strong> to save.</div>' : '');
+  } catch(e) { box.innerHTML = `<div class="text-xs mt-8" style="color:var(--red)">${e.message}</div>`; }
+}
+
 async function recalcStudioCharge(pid) {
   const rehearsal_weekly_hours = parseFloat(document.getElementById('ba-weekly-hrs').value||0);
   const rehearsal_weeks = parseFloat(document.getElementById('ba-weeks').value||0);
@@ -3899,6 +4045,7 @@ async function renderRevenueTab() {
     const totalActual   = counted.reduce((s,r) => s+r.actual, 0);
     tc.innerHTML = `
       ${showBottomLine(p, totalActual, totalExpected)}
+      <div id="tg-box-rev"></div>
 
       ${forecast && forecast.forecasted_revenue !== null ? `
       <div class="card mb-16"><div class="card-body">
@@ -3942,6 +4089,7 @@ async function renderRevenueTab() {
               <td colspan="${canManage?2:1}"></td>
             </tr>
             </tbody></table></div>`}`;
+    loadTicketGoal(p, 'tg-box-rev', entries);
   } catch(e) {
     document.getElementById('prod-tab-content').innerHTML = `<div class="empty"><p>${e.message}</p></div>`;
   }
