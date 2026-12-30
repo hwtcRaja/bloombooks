@@ -703,6 +703,7 @@ def init_db():
         ("bb_productions",       "rehearsal_hours_per_session","REAL DEFAULT 0"),
         ("bb_productions",       "rehearsal_weekly_hours",     "REAL DEFAULT 0"),
         ("bb_productions",       "expected_sell_through",      "REAL"),
+        ("bb_productions",       "ticket_estimate_basis",      "TEXT"),
         ("bb_productions",       "studio_charge",              "REAL DEFAULT 0"),
         ("bb_productions",       "hard_costs_locked",          "INTEGER DEFAULT 0"),
         ("bb_productions",       "hard_costs_total",           "REAL DEFAULT 0"),
@@ -3832,6 +3833,61 @@ SUGGESTED_DEPARTMENT_SPLIT = [
 # hard_costs_total before "remaining balance" is even computed.
 HARD_COST_LIKE_DEPARTMENT_NAMES = {'rehearsal space', 'performance space', 'licensing rights'}
 
+# Comparable shows: same category, finished (closed/archived, or past its
+# first performance), newest season first. Ordered by season rather than id
+# so shows imported later from old spreadsheets still land in the right place.
+COMPARABLE_ORDER = "ORDER BY season DESC NULLS LAST, first_performance_date DESC NULLS LAST, id DESC"
+
+def comparable_shows(conn, category, exclude_pid, limit=15, extra_where=''):
+    if not category:
+        return []
+    today_s = date.today().isoformat()
+    rows = conn.execute(f'''SELECT * FROM bb_productions
+        WHERE category=%s AND id<>%s
+          AND (status IN ('closed','archived') OR (first_performance_date IS NOT NULL AND first_performance_date < %s))
+          {extra_where}
+        {COMPARABLE_ORDER} LIMIT %s''', (category, exclude_pid, today_s, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+def _revenue_by_kind(conn, pid):
+    """Actual tickets / concessions / program ads for one show, from the
+    Revenue tab lines plus whatever comes live from RoleCall."""
+    out = {'tickets': 0.0, 'concessions': 0.0, 'program_ads': 0.0}
+    for r in conn.execute('SELECT source, actual FROM bb_production_revenue WHERE production_id=%s', (pid,)).fetchall():
+        src = (r['source'] or '').strip().lower()
+        if src.startswith('ticket sales'): out['tickets'] += float(r['actual'] or 0)
+        elif src == 'concessions': out['concessions'] += float(r['actual'] or 0)
+        elif src.startswith('program ads'): out['program_ads'] += float(r['actual'] or 0)
+    try:
+        for r in rolecall_ticket_lines(conn, pid):
+            if r.get('exclude_from_total') or not r.get('available', True):
+                continue
+            src = (r.get('source') or '')
+            if src == 'Ticket Sales (RoleCall)': out['tickets'] += float(r.get('actual') or 0)
+            elif src == 'Concessions (RoleCall)': out['concessions'] += float(r.get('actual') or 0)
+            elif src == 'Program Ads (RoleCall)': out['program_ads'] += float(r.get('actual') or 0)
+    except Exception:
+        pass
+    return {k: round(v, 2) for k, v in out.items()}
+
+def past_revenue_history(conn, prod, limit=3):
+    """What the last few finished same-category shows actually took in from
+    tickets and concessions — for the Budget Approval revenue estimate."""
+    shows = []
+    for c in comparable_shows(conn, prod.get('category'), prod['id']):
+        rv = _revenue_by_kind(conn, c['id'])
+        if not rv['tickets'] and not rv['concessions']:
+            continue
+        shows.append({'id': c['id'], 'name': c['name'], 'season': c['season'], **rv})
+        if len(shows) >= limit:
+            break
+    tix = [x['tickets'] for x in shows if x['tickets']]
+    conc = [x['concessions'] for x in shows if x['concessions']]
+    return {'shows': shows,
+            'avg_tickets': round(sum(tix) / len(tix), 2) if tix else None,
+            'avg_concessions': round(sum(conc) / len(conc), 2) if conc else None,
+            'tickets_based_on': len(tix), 'concessions_based_on': len(conc)}
+
 def _historical_department_mix(conn, category, exclude_pid):
     """Averages each comparable same-category show's own department mix (as
     a % of that show's discretionary department spending) into one blended
@@ -3844,8 +3900,7 @@ def _historical_department_mix(conn, category, exclude_pid):
     # actually have department budget data — otherwise a handful of newer
     # shows with no departments allocated yet would push out older shows
     # that actually have real data to learn from, just for being more recent.
-    candidates = conn.execute('''SELECT id, name, season FROM bb_productions
-                            WHERE category=%s AND id!=%s ORDER BY id DESC LIMIT 15''', (category, exclude_pid)).fetchall()
+    candidates = comparable_shows(conn, category, exclude_pid)
     pct_by_name = {}
     used_shows = []
     for c in candidates:
@@ -3854,7 +3909,9 @@ def _historical_department_mix(conn, category, exclude_pid):
         c = dict(c)
         rows = conn.execute('''SELECT name, total_amount FROM bb_budgets
                                WHERE production_id=%s AND is_active=1 AND hard_cost_kind IS NULL''', (c['id'],)).fetchall()
-        rows = [dict(r) for r in rows if (r['name'] or '').strip().lower() not in HARD_COST_LIKE_DEPARTMENT_NAMES]
+        # one-time purchases (e.g. "New Projector (one-time)") aren't part of a normal show's split
+        rows = [dict(r) for r in rows if (r['name'] or '').strip().lower() not in HARD_COST_LIKE_DEPARTMENT_NAMES
+                and 'one-time' not in (r['name'] or '').lower()]
         show_total = sum(r['total_amount'] for r in rows)
         if show_total <= 0:
             continue
@@ -4232,7 +4289,8 @@ def _comparable_sell_through(conn, prod, limit=3):
         return {'shows': [], 'avg_pct': None, 'category': None}
     today_s = date.today().isoformat()
     rows = conn.execute('''SELECT id, name, season, source_rc_production_id FROM bb_productions
-        WHERE category=%s AND id<>%s AND source_rc_production_id IS NOT NULL ORDER BY id DESC LIMIT 12''',
+        WHERE category=%s AND id<>%s AND source_rc_production_id IS NOT NULL
+        ORDER BY season DESC NULLS LAST, first_performance_date DESC NULLS LAST, id DESC LIMIT 12''',
         (category, prod['id'])).fetchall()
     shows = []
     for r in rows:
@@ -4258,6 +4316,21 @@ def _sell_through_for(conn, prod):
     return None, 'none', comps
 
 
+def _ticket_basis(prod, sell_estimate, history):
+    """Which ticket figure the revenue estimate uses: what was chosen on this
+    show, else sell-through x full house when we have it, else the average of
+    past shows' ticket sales, else a full house."""
+    chosen = prod.get('ticket_estimate_basis')
+    if chosen == 'past_average' and history.get('avg_tickets'):
+        return 'past_average'
+    if chosen == 'sell_through' and sell_estimate:
+        return 'sell_through'
+    if sell_estimate:
+        return 'sell_through'
+    if history.get('avg_tickets'):
+        return 'past_average'
+    return 'full_house'
+
 @app.route('/api/productions/<int:pid>/ticket-goal', methods=['GET'])
 def get_ticket_goal_data(pid):
     """Ticket pricing, house size and how full comparable shows got, for the
@@ -4278,6 +4351,8 @@ def get_ticket_goal_data(pid):
                            'comparable_avg_pct': comps['avg_pct'], 'category': comps['category']}
     out['est_ticket_sales'] = prod.get('est_ticket_sales') or 0
     out['est_concessions'] = prod.get('est_concessions') or 0
+    out['past_revenue'] = past_revenue_history(conn, prod)
+    out['ticket_basis_chosen'] = prod.get('ticket_estimate_basis')
     out['rising_stars'] = _is_rising_stars_category(prod.get('category'))
     conn.close()
     return jsonify(out)
@@ -4305,7 +4380,17 @@ def set_expected_sell_through(pid):
     # While approval is pending only the approvers can still adjust it.
     if prod.get('budget_approval_status') == 'pending_approval' and u['role'] not in PRODUCTION_ADMIN_ROLES:
         conn.close(); return jsonify({'error': 'Locked while approval is pending'}), 409
-    v = (request.json or {}).get('pct')
+    body = request.json or {}
+    if 'basis' in body:
+        b = body.get('basis')
+        if b not in (None, '', 'sell_through', 'past_average'):
+            conn.close(); return jsonify({'error': 'Unknown basis'}), 400
+        conn.execute('UPDATE bb_productions SET ticket_estimate_basis=%s WHERE id=%s', (b or None, pid))
+        if 'pct' not in body:
+            conn.commit(); conn.close()
+            log_action(u['id'], 'set_ticket_estimate_basis', 'production', pid, str(b))
+            return jsonify({'ok': True, 'basis': b or None})
+    v = body.get('pct')
     if v in (None, ''):
         val = None
     else:
@@ -4626,9 +4711,7 @@ def get_revenue_forecast(pid):
         conn.close()
         return jsonify({'forecasted_revenue': None, 'forecasted_expenses': None, 'forecasted_net': None,
                          'basis': [], 'note': 'This show has no category set, so there is nothing comparable to average.'})
-    comps = conn.execute('''SELECT id, name, season FROM bb_productions
-                            WHERE category=%s AND id!=%s ORDER BY id DESC LIMIT 3''', (category, pid)).fetchall()
-    comps = [dict(c) for c in comps]
+    comps = comparable_shows(conn, category, pid, limit=3)
     basis = []
     for c in comps:
         rev = conn.execute('SELECT COALESCE(SUM(actual),0) AS actual FROM bb_production_revenue WHERE production_id=%s', (c['id'],)).fetchone()
@@ -4636,6 +4719,12 @@ def get_revenue_forecast(pid):
         rc_line = rolecall_revenue_line(conn, c['id'])
         if rc_line:
             actual += rc_line['actual']
+        try:
+            _te, t_act, t_any = rolecall_ticket_totals(conn, c['id'])
+            if t_any:
+                actual += t_act
+        except Exception:
+            pass
         spent_row = conn.execute('SELECT COALESCE(SUM(spent),0) AS spent FROM bb_budgets WHERE production_id=%s', (c['id'],)).fetchone()
         spent = round(spent_row['spent'] or 0, 2)
         actual = round(actual, 2)
@@ -5241,31 +5330,12 @@ def get_suggested_concessions(pid):
     prod = conn.execute('SELECT category FROM bb_productions WHERE id=%s', (pid,)).fetchone()
     if not prod:
         conn.close(); return jsonify({'error': 'Not found'}), 404
-    category = dict(prod).get('category')
-    suggested = None
-    used_shows = []
-    if category:
-        candidates = conn.execute('''SELECT id, name FROM bb_productions
-            WHERE category=%s AND id!=%s ORDER BY id DESC LIMIT 15''', (category, pid)).fetchall()
-        amounts = []
-        for c in candidates:
-            if len(used_shows) >= 3:
-                break
-            c = dict(c)
-            row = conn.execute('''SELECT COALESCE(SUM(actual),0) as actual FROM bb_production_revenue
-                WHERE production_id=%s AND LOWER(source)='concessions' ''', (c['id'],)).fetchone()
-            actual = row['actual'] if row else 0
-            if not actual:
-                try:
-                    actual = sum(r['actual'] for r in rolecall_ticket_lines(conn, c['id'])
-                                 if r.get('source') == 'Concessions (RoleCall)')
-                except Exception:
-                    actual = 0
-            if actual and actual > 0:
-                amounts.append(actual)
-                used_shows.append(c['name'])
-        if amounts:
-            suggested = round(sum(amounts) / len(amounts), 2)
+    prod = conn.execute('SELECT * FROM bb_productions WHERE id=%s', (pid,)).fetchone()
+    # Same shows and average as the "What past shows took in" table, so the
+    # two never disagree.
+    hist = past_revenue_history(conn, dict(prod))
+    suggested = hist['avg_concessions']
+    used_shows = [x['name'] for x in hist['shows'] if x['concessions']]
     conn.close()
     return jsonify({'suggested': suggested, 'based_on': used_shows})
 
@@ -5307,7 +5377,15 @@ def get_suggested_total_budget(pid):
             full_house = round(st['capacity'] * (sum(paid_types) / len(paid_types)), 2)
             full_house_source = 'RoleCall ticket prices x seats'
     sell_pct, sell_source, sell_comps = _sell_through_for(conn, prod)
-    ticket_estimate = round(full_house * sell_pct / 100.0, 2) if (full_house and sell_pct) else full_house
+    sell_estimate = round(full_house * sell_pct / 100.0, 2) if (full_house and sell_pct) else None
+    history = past_revenue_history(conn, prod)
+    basis = _ticket_basis(prod, sell_estimate, history)
+    if basis == 'past_average':
+        ticket_estimate = history['avg_tickets']
+    elif basis == 'sell_through':
+        ticket_estimate = sell_estimate
+    else:
+        ticket_estimate = full_house
     revenue_estimate = (ticket_estimate or 0) + (prod.get('est_concessions') or 0)
     if _is_rising_stars_category(category):
         rc_line = rolecall_revenue_line(conn, pid)
@@ -5319,9 +5397,8 @@ def get_suggested_total_budget(pid):
     comps_basis = []
     scaled_by_revenue = False
     if category:
-        comps = conn.execute('''SELECT id, name, season, total_budget FROM bb_productions
-                                WHERE category=%s AND id!=%s AND total_budget>0 ORDER BY id DESC LIMIT 3''', (category, pid)).fetchall()
-        comps_basis = [dict(c) for c in comps]
+        comps_basis = [{'id': c['id'], 'name': c['name'], 'season': c['season'], 'total_budget': c['total_budget']}
+                       for c in comparable_shows(conn, category, pid, limit=3, extra_where='AND total_budget > 0')]
         for c in comps_basis:
             rev_row = conn.execute('SELECT COALESCE(SUM(actual),0) as actual FROM bb_production_revenue WHERE production_id=%s', (c['id'],)).fetchone()
             actual_rev = rev_row['actual'] or 0
@@ -5361,6 +5438,8 @@ def get_suggested_total_budget(pid):
         'full_house_source': full_house_source,
         'sell_through_pct': sell_pct,
         'sell_through_source': sell_source,
+        'ticket_basis': basis,
+        'past_avg_tickets': history['avg_tickets'],
         'comparable_avg_budget': comp_avg,
         'comparable_scaled_by_revenue': scaled_by_revenue,
         'comparable_basis': comps_basis,
