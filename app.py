@@ -3021,6 +3021,23 @@ def list_productions():
         prod['total_revenue_actual']   = act
         prod['net_cost'] = prod['total_spent'] - act
         prod['bottom_line'] = show_cost_breakdown(prod, prod['budgets'], act)
+        # Which RoleCall production this show is tied to (schedule, tickets,
+        # concessions, enrollment all come from it), and whether it still exists.
+        rc_id = prod.get('source_rc_production_id')
+        if not rc_id:
+            try:
+                lk = conn.execute('SELECT rc_production_id FROM bb_rolecall_links WHERE bb_production_id=%s', (prod['id'],)).fetchone()
+                rc_id = lk['rc_production_id'] if lk else None
+            except Exception:
+                conn.rollback(); rc_id = None
+        prod['rc_link'] = None
+        if rc_id:
+            try:
+                r = conn.execute('SELECT name FROM productions WHERE id=%s', (rc_id,)).fetchone()
+            except Exception:
+                conn.rollback(); r = None
+            prod['rc_link'] = {'id': rc_id, 'name': r['name'] if r else None, 'found': bool(r),
+                               'full': bool(prod.get('source_rc_production_id'))}
         prod['i_am_producer'] = any(m['user_id']==u['id'] and m['member_role']=='producer' for m in prod['members'])
         prod['i_am_resident_producer'] = u['role'] == 'resident_producer' or \
             any(m['user_id']==u['id'] and m['member_role']=='resident_producer' for m in prod['members'])
@@ -3856,6 +3873,12 @@ def _historical_department_mix(conn, category, exclude_pid):
 
 import math
 
+def _rc_location_is_studio(loc):
+    """On-site = blank or HWTC (RoleCall's _event_is_onsite), plus the
+    'Studio' / 'HWTC Studio' spellings RoleCall itself normalizes to HWTC."""
+    loc = (loc or '').strip().upper()
+    return (not loc) or loc in ('HWTC', 'STUDIO', 'HWTC STUDIO', 'THE STUDIO') or loc.startswith('HWTC')
+
 def _rc_production_rehearsal_schedule(conn, rc_prod_id):
     """Studio time for a RoleCall production, from its calendar events.
     Only events that actually use the studio count, using RoleCall's own
@@ -3868,14 +3891,24 @@ def _rc_production_rehearsal_schedule(conn, rc_prod_id):
              'studio_total_hours': 0.0, 'studio_events': [], 'studio_excluded': {}}
     if not rc_prod_id:
         return empty
+    read_error = None
     try:
         rows = conn.execute('''SELECT name, event_date, end_date, start_time, end_time, status, location, is_external
                                FROM events WHERE production_id=%s ORDER BY event_date, start_time''', (rc_prod_id,)).fetchall()
-    except Exception:
+    except Exception as e:
+        # A failed query aborts the transaction — roll back before retrying,
+        # or the fallback fails too and we'd silently report 0 events.
+        try: conn.rollback()
+        except Exception: pass
+        read_error = str(e).splitlines()[0][:200]
         try:
             rows = conn.execute('''SELECT name, event_date, start_time, end_time
                                    FROM events WHERE production_id=%s ORDER BY event_date''', (rc_prod_id,)).fetchall()
-        except Exception:
+            read_error = None
+        except Exception as e2:
+            try: conn.rollback()
+            except Exception: pass
+            read_error = str(e2).splitlines()[0][:200]
             rows = []
     def _d(v):
         if not v: return None
@@ -3893,7 +3926,7 @@ def _rc_production_rehearsal_schedule(conn, rc_prod_id):
             reason = 'cancelled'
         elif r.get('is_external'):
             reason = 'external'
-        elif (r.get('location') or '').strip() and (r.get('location') or '').strip().upper() != 'HWTC':
+        elif not _rc_location_is_studio(r.get('location')):
             reason = 'offsite'
         if reason:
             excluded[reason] = excluded.get(reason, 0) + 1
@@ -3924,6 +3957,10 @@ def _rc_production_rehearsal_schedule(conn, rc_prod_id):
         'studio_total_hours': round(total_hours, 2),
         'studio_events': counted,
         'studio_excluded': excluded,
+        'calendar_event_count': len(rows),
+        'offsite_locations': sorted({(dict(r).get('location') or '').strip() for r in rows
+                                     if not _rc_location_is_studio(dict(r).get('location'))})[:8],
+        'read_error': read_error,
     }
 
 def _rc_row_to_estimate(rc):
@@ -4090,6 +4127,14 @@ def link_production_to_rc_production(pid):
     if not prod:
         conn.close(); return jsonify({'error': 'Not found'}), 404
     prod = dict(prod)
+    # Re-linking is allowed when the RoleCall production it pointed to is gone.
+    if prod.get('source_rc_production_id'):
+        try:
+            still_there = conn.execute('SELECT 1 FROM productions WHERE id=%s', (prod['source_rc_production_id'],)).fetchone()
+        except Exception:
+            conn.rollback(); still_there = True
+        if not still_there:
+            prod['source_rc_production_id'] = None
     if prod.get('source_rc_production_id') or prod.get('source_licensing_request_id'):
         conn.close()
         return jsonify({'error': 'This production is already linked to RoleCall'}), 400
@@ -4192,10 +4237,20 @@ def get_rc_studio_schedule(pid):
     prod = conn.execute('SELECT source_rc_production_id FROM bb_productions WHERE id=%s', (pid,)).fetchone()
     rc_id = prod and prod['source_rc_production_id']
     sched = _rc_production_rehearsal_schedule(conn, rc_id) if rc_id else None
+    rc_name = None
+    if rc_id:
+        try:
+            r = conn.execute('SELECT name FROM productions WHERE id=%s', (rc_id,)).fetchone()
+            rc_name = r['name'] if r else None
+        except Exception:
+            conn.rollback()
     conn.close()
     if not sched:
         return jsonify({'linked': False})
     sched['linked'] = True
+    sched['rc_production_id'] = rc_id
+    sched['rc_production_name'] = rc_name
+    sched['rc_production_found'] = rc_name is not None
     return jsonify(sched)
 
 @app.route('/api/productions/<int:pid>/rehearsal-schedule', methods=['PUT'])
