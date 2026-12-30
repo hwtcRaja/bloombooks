@@ -713,6 +713,7 @@ def init_db():
         ("bb_productions",       "budget_approval_status",     "TEXT DEFAULT 'draft'"),
         ("bb_productions",       "budget_requested_by",        "INTEGER"),
         ("bb_productions",       "budget_requested_at",        "TEXT"),
+        ("bb_productions",       "budget_requested_total",     "REAL"),
         ("bb_productions",       "budget_sent_back_note",      "TEXT"),
         ("bb_productions",       "budget_sent_back_at",        "TEXT"),
         ("bb_pricing_settings",  "rental_rate_per_hour",       "REAL DEFAULT 20"),
@@ -4521,9 +4522,21 @@ def request_budget_approval(pid):
         conn.close(); return jsonify({'error': 'A request is already pending review'}), 409
     if not prod.get('hard_costs_total'):
         conn.close(); return jsonify({'error': 'Save hard costs before requesting approval'}), 400
+    # Optional: the total the producer is asking for (from the budget planner).
+    req_total = (request.json or {}).get('requested_total') if request.is_json else None
+    if req_total in ('', None):
+        req_total = None
+    else:
+        try:
+            req_total = round(float(req_total), 2)
+        except (TypeError, ValueError):
+            conn.close(); return jsonify({'error': 'Requested total must be a number'}), 400
+        if req_total < (prod.get('hard_costs_total') or 0):
+            conn.close(); return jsonify({'error': f"The total can't be less than the hard costs (${(prod.get('hard_costs_total') or 0):,.2f})"}), 400
+    prod['budget_requested_total'] = req_total
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     conn.execute('''UPDATE bb_productions SET budget_approval_status='pending_approval',
-        budget_requested_by=%s, budget_requested_at=%s WHERE id=%s''', (u['id'], now, pid))
+        budget_requested_by=%s, budget_requested_at=%s, budget_requested_total=%s WHERE id=%s''', (u['id'], now, req_total, pid))
     conn.commit(); conn.close()
     log_action(u['id'], 'requested_budget_approval', 'production', pid, prod.get('name',''))
     try:
@@ -4532,6 +4545,7 @@ def request_budget_approval(pid):
                 email_html('Budget Approval Requested',
                     f'<p><strong>{u["name"]}</strong> has requested budget approval for <strong>{prod.get("name","")}</strong> ({prod.get("season","")}).</p>'
                     f'<p>Hard costs total: ${(prod.get("hard_costs_total") or 0):,.2f}</p>'
+                    + (f'<p>Total budget requested: ${prod["budget_requested_total"]:,.2f}</p>' if prod.get('budget_requested_total') else '') +
                     '<p>Review it and either approve with a total budget, or send it back for adjustments.</p>',
                     'Review in BloomBooks', app_link('production', pid)))
     except Exception as e:
