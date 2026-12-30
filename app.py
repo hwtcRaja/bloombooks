@@ -3857,41 +3857,73 @@ def _historical_department_mix(conn, category, exclude_pid):
 import math
 
 def _rc_production_rehearsal_schedule(conn, rc_prod_id):
-    """A RoleCall production's schedule IS its calendar events (production_id
-    on the events table) — not a separate concept. Weekly hours is the total
-    duration across all of that production's events, averaged over however
-    many weeks those events span (their earliest to latest date, rounded up).
-    This naturally includes performance dates along with rehearsals, since
-    RoleCall doesn't distinguish event sub-types here — the whole schedule is
-    what's charged for studio use."""
+    """Studio time for a RoleCall production, from its calendar events.
+    Only events that actually use the studio count, using RoleCall's own
+    rules: not cancelled/closed, not marked external, and on-site (location
+    blank or 'HWTC' — same check as RoleCall's _event_is_onsite). So a
+    performance at a partner venue, or a cancelled rehearsal, isn't charged.
+    Weeks = calendar weeks that have at least one counted event.
+    Multi-day events count their hours once per day."""
+    empty = {'rehearsal_weekly_hours': 0.0, 'rehearsal_sessions_per_week': 0, 'rehearsal_weeks_computed': None,
+             'studio_total_hours': 0.0, 'studio_events': [], 'studio_excluded': {}}
     if not rc_prod_id:
-        return {'rehearsal_weekly_hours': 0.0, 'rehearsal_sessions_per_week': 0, 'rehearsal_weeks_computed': None}
+        return empty
     try:
-        rows = conn.execute('''SELECT event_date, start_time, end_time
-                               FROM events WHERE production_id=%s''', (rc_prod_id,)).fetchall()
+        rows = conn.execute('''SELECT name, event_date, end_date, start_time, end_time, status, location, is_external
+                               FROM events WHERE production_id=%s ORDER BY event_date, start_time''', (rc_prod_id,)).fetchall()
     except Exception:
-        rows = []
+        try:
+            rows = conn.execute('''SELECT name, event_date, start_time, end_time
+                                   FROM events WHERE production_id=%s ORDER BY event_date''', (rc_prod_id,)).fetchall()
+        except Exception:
+            rows = []
+    def _d(v):
+        if not v: return None
+        if isinstance(v, date): return v
+        try: return datetime.strptime(str(v)[:10], '%Y-%m-%d').date()
+        except Exception: return None
     total_hours = 0.0
     dates = []
+    counted = []
+    excluded = {}
     for r in rows:
         r = dict(r)
-        total_hours += _pc_hours_between(r.get('start_time') or '', r.get('end_time') or '')
-        if r.get('event_date'):
-            dates.append(r['event_date'])
-    weeks = None
-    if dates:
-        try:
-            parsed = [d if isinstance(d, date) else datetime.strptime(str(d), '%Y-%m-%d').date() for d in dates]
-            weeks = max(1, math.ceil((max(parsed) - min(parsed)).days / 7))
-        except Exception:
-            weeks = None
-    event_count = len(rows)
+        reason = None
+        if (r.get('status') or '').lower() in ('cancelled', 'closed'):
+            reason = 'cancelled'
+        elif r.get('is_external'):
+            reason = 'external'
+        elif (r.get('location') or '').strip() and (r.get('location') or '').strip().upper() != 'HWTC':
+            reason = 'offsite'
+        if reason:
+            excluded[reason] = excluded.get(reason, 0) + 1
+            continue
+        hrs = _pc_hours_between(r.get('start_time') or '', r.get('end_time') or '')
+        d0, d1 = _d(r.get('event_date')), _d(r.get('end_date'))
+        days = (d1 - d0).days + 1 if (d0 and d1 and d1 > d0) else 1
+        if not hrs:
+            excluded['no_times'] = excluded.get('no_times', 0) + 1
+        total_hours += hrs * days
+        if d0:
+            dates.append(d0)
+            if d1 and d1 > d0: dates.append(d1)
+        counted.append({'name': r.get('name') or 'Event', 'date': str(r.get('event_date') or '')[:10],
+                        'start': r.get('start_time') or '', 'end': r.get('end_time') or '',
+                        'hours': round(hrs * days, 2)})
+    # Weeks = calendar weeks that actually have studio time, so a lone
+    # audition a month early (or a gap week) doesn't stretch the count and
+    # water down the weekly average. Total hours is the same either way.
+    weeks = len({d.isocalendar()[:2] for d in dates}) or None
+    event_count = len(counted)
     weekly_hours = round(total_hours / weeks, 2) if weeks else round(total_hours, 2)
     sessions_per_week = round(event_count / weeks, 1) if weeks else event_count
     return {
         'rehearsal_weekly_hours': weekly_hours,
         'rehearsal_sessions_per_week': sessions_per_week,
         'rehearsal_weeks_computed': weeks,
+        'studio_total_hours': round(total_hours, 2),
+        'studio_events': counted,
+        'studio_excluded': excluded,
     }
 
 def _rc_row_to_estimate(rc):
@@ -4090,6 +4122,81 @@ def link_production_to_rc_production(pid):
     conn.commit(); conn.close()
     log_action(u['id'], 'linked_production_to_rc_production', 'production', pid, rc_prod['name'])
     return jsonify({'ok': True, 'studio_charge': studio})
+
+@app.route('/api/productions/<int:pid>/ticket-goal', methods=['GET'])
+def get_ticket_goal_data(pid):
+    """Ticket pricing and house size from RoleCall ticketing (shared database),
+    for the break-even / ticket-goal slider. Costs and other revenue are
+    worked out on the page from the show's budget and revenue lines."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    prod = conn.execute('SELECT source_rc_production_id FROM bb_productions WHERE id=%s', (pid,)).fetchone()
+    rc_id = prod and prod['source_rc_production_id']
+    out = {'linked': bool(rc_id), 'ticket_types': [], 'performances': 0, 'capacity': 0,
+           'paid_sold': 0, 'comps': 0, 'avg_sold_price': None, 'charge_service_fee': False, 'fee_rate': 0.03}
+    if not rc_id:
+        conn.close(); return jsonify(out)
+    try:
+        types = conn.execute('''SELECT DISTINCT tt.id, tt.name, tt.price_cents FROM ticket_types tt
+            LEFT JOIN performance_ticket_types ptt ON ptt.ticket_type_id = tt.id
+            LEFT JOIN performances pf ON pf.id = COALESCE(ptt.performance_id, tt.performance_id)
+            WHERE COALESCE(tt.active, TRUE) AND (tt.production_id=%s OR pf.production_id=%s)''', (rc_id, rc_id)).fetchall()
+        out['ticket_types'] = sorted([{'name': t['name'], 'price': (t['price_cents'] or 0) / 100.0} for t in types],
+                                     key=lambda x: -x['price'])
+        perfs = conn.execute('''SELECT pf.id, pf.ga_capacity, pf.reserved_seating, sm.capacity AS map_capacity,
+                (SELECT COUNT(*) FROM seat_map_seats s WHERE s.seat_map_id = pf.seat_map_id AND COALESCE(s.active, TRUE)) AS map_seats
+            FROM performances pf LEFT JOIN seat_maps sm ON sm.id = pf.seat_map_id
+            WHERE pf.production_id=%s AND COALESCE(pf.status,'') NOT IN ('cancelled')''', (rc_id,)).fetchall()
+        out['performances'] = len(perfs)
+        cap = 0
+        for pf in perfs:
+            if pf['reserved_seating'] and (pf['map_seats'] or pf['map_capacity']):
+                cap += int(pf['map_seats'] or pf['map_capacity'] or 0)
+            else:
+                cap += int(pf['ga_capacity'] or pf['map_capacity'] or pf['map_seats'] or 0)
+        out['capacity'] = cap
+        real = "o.status='completed' AND COALESCE(o.sale_channel,'public') <> 'test'"
+        t = conn.execute(f'''SELECT COUNT(*) FILTER (WHERE COALESCE(t.price_cents,0) > 0) AS paid,
+                COUNT(*) FILTER (WHERE COALESCE(t.price_cents,0) = 0) AS comps,
+                COALESCE(SUM(t.price_cents) FILTER (WHERE COALESCE(t.price_cents,0) > 0),0) AS paid_cents
+            FROM tickets t JOIN ticket_orders o ON o.id=t.ticket_order_id JOIN performances pf ON pf.id=t.performance_id
+            WHERE pf.production_id=%s AND {real}''', (rc_id,)).fetchone()
+        out['paid_sold'] = int(t['paid'] or 0); out['comps'] = int(t['comps'] or 0)
+        if out['paid_sold']:
+            out['avg_sold_price'] = round(int(t['paid_cents']) / out['paid_sold'] / 100.0, 2)
+        f = conn.execute(f'''SELECT COALESCE(SUM(o.square_fee_cents),0) AS sq, COALESCE(SUM(o.total_cents),0) AS tot
+            FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id
+            WHERE pf.production_id=%s AND {real} AND o.square_fee_cents IS NOT NULL''', (rc_id,)).fetchone()
+        rp = conn.execute('SELECT COALESCE(charge_service_fee, FALSE) AS c FROM productions WHERE id=%s', (rc_id,)).fetchone()
+        out['charge_service_fee'] = bool(rp and rp['c'])
+        if out['charge_service_fee']:
+            out['fee_rate'] = 0.0   # buyers cover Square's fee at checkout
+        elif f and int(f['tot'] or 0) > 0:
+            out['fee_rate'] = round(int(f['sq']) / int(f['tot']), 4)   # what Square actually took on this show
+    except Exception as e:
+        conn.rollback()
+        app.logger.warning(f'ticket-goal read failed for {pid}: {e}')
+        out['error'] = 'Could not read RoleCall ticketing'
+    conn.close()
+    return jsonify(out)
+
+@app.route('/api/productions/<int:pid>/rc-studio-schedule', methods=['GET'])
+def get_rc_studio_schedule(pid):
+    """What the RoleCall calendar says this show uses the studio for — the
+    events counted, what was left out and why — so the Budget Approval tab
+    can show its work and re-pull the hours/weeks."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    prod = conn.execute('SELECT source_rc_production_id FROM bb_productions WHERE id=%s', (pid,)).fetchone()
+    rc_id = prod and prod['source_rc_production_id']
+    sched = _rc_production_rehearsal_schedule(conn, rc_id) if rc_id else None
+    conn.close()
+    if not sched:
+        return jsonify({'linked': False})
+    sched['linked'] = True
+    return jsonify(sched)
 
 @app.route('/api/productions/<int:pid>/rehearsal-schedule', methods=['PUT'])
 def update_rehearsal_schedule(pid):
