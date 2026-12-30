@@ -5558,14 +5558,29 @@ def esign_page(token):
 
 PC_DAY_NAMES = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
 
-def _pc_hours_between(start_time, end_time):
+def _pc_minutes(t):
+    """'18:00', '18:00:00', '6:00 PM', '6pm' -> minutes past midnight, or None."""
+    t = str(t or '').strip().lower().replace('.', '')
+    if not t:
+        return None
+    ampm = None
+    if t.endswith('am') or t.endswith('pm'):
+        ampm = t[-2:]
+        t = t[:-2].strip()
+    parts = t.split(':')
     try:
-        sh, sm = [int(x) for x in start_time.split(':')]
-        eh, em = [int(x) for x in end_time.split(':')]
-        mins = (eh*60+em) - (sh*60+sm)
-        return max(0, mins)/60.0
-    except Exception:
+        h = int(parts[0]); m = int(parts[1]) if len(parts) > 1 and parts[1] else 0
+    except (ValueError, IndexError):
+        return None
+    if ampm == 'pm' and h < 12: h += 12
+    if ampm == 'am' and h == 12: h = 0
+    return h*60 + m
+
+def _pc_hours_between(start_time, end_time):
+    sm, em = _pc_minutes(start_time), _pc_minutes(end_time)
+    if sm is None or em is None:
         return 0.0
+    return max(0, em - sm)/60.0
 
 @app.route('/api/space-capacity-hours', methods=['GET'])
 def get_space_capacity_hours():
@@ -6597,7 +6612,7 @@ def get_contractor_payable_events(cid):
             suggested_per_session = pay_rate_amount
         else:
             suggested_per_session = round(pay_rate_amount * session_hours, 2)
-        events = conn.execute('''SELECT id, name, event_date FROM events
+        events = conn.execute('''SELECT id, name, event_date, start_time, end_time FROM events
             WHERE program_id=%s ORDER BY event_date''', (p['id'],)).fetchall()
         events = [dict(e) for e in events]
         # Registered class sessions don't always get a real `events` row —
@@ -6620,6 +6635,10 @@ def get_contractor_payable_events(cid):
         for s in sessions:
             events.append({'id': 'session_' + s['id'], 'name': s['name'] or 'Session', 'event_date': s['start_date'], 'is_synthetic': True})
         events.sort(key=lambda e: e['event_date'] or '')
+        expected_pay = float(p['instructor_expected_pay'] or 0)
+        # No per-unit rate set, but a flat expected pay for the course: split it
+        # evenly across the course's sessions.
+        flat_per_session = round(expected_pay / len(events), 2) if (pay_rate_amount <= 0 and expected_pay > 0 and events) else 0.0
         event_list = []
         for e in events:
             # Hard gate: a session is only payable once someone's logged paid-
@@ -6635,6 +6654,23 @@ def get_contractor_payable_events(cid):
                     (e['id'], vol['id'])).fetchone()
                 logged_hours = float(logged_row['t']) if logged_row else 0.0
             has_logged_hours = logged_hours > 0
+            # Work out this session's amount. Hourly length comes from the
+            # program's meeting time, then the event's own start/end, then the
+            # hours actually logged — older programs often have no meeting time.
+            amount_basis = ''
+            if pay_rate_amount > 0 and pay_rate_type == 'per_class':
+                amount = pay_rate_amount; amount_basis = 'per class'
+            elif pay_rate_amount > 0:
+                hrs = session_hours or _pc_hours_between(e.get('start_time') or '', e.get('end_time') or '')
+                src = 'scheduled'
+                if not hrs and logged_hours:
+                    hrs = logged_hours; src = 'logged'
+                amount = round(pay_rate_amount * hrs, 2)
+                amount_basis = ('%sh %s' % (round(hrs, 2), src)) if hrs else 'no session length'
+            elif flat_per_session:
+                amount = flat_per_session; amount_basis = 'expected pay \u00f7 %d sessions' % len(events)
+            else:
+                amount = 0.0; amount_basis = 'no pay rate'
             paid_q = '''SELECT cp.amount FROM bb_contractor_payment_events cpe
                 JOIN bb_contractor_payments cp ON cp.id = cpe.payment_id
                 WHERE cpe.rolecall_event_id=%s AND cp.status != 'void\''''
@@ -6647,7 +6683,8 @@ def get_contractor_payable_events(cid):
             event_list.append({
                 'id': e['id'], 'name': e['name'], 'event_date': e['event_date'],
                 'session_hours': round(session_hours, 2),
-                'suggested_amount': suggested_per_session,
+                'suggested_amount': amount,
+                'amount_basis': amount_basis,
                 'already_paid': bool(paid_row),
                 'has_logged_hours': has_logged_hours,
                 'logged_hours': round(logged_hours, 2),
