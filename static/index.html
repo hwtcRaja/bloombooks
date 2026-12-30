@@ -3511,7 +3511,9 @@ async function loadSuggestedTotalBudgetHint(pid) {
         parts.push(compLabel);
       }
       hintEl.textContent = `Suggested total budget: ${fmtMoney(s.suggested_total_budget)} (from ${parts.join(' and ')})`
-        + (s.full_house_ticket_sales ? (s.sell_through_pct ? ` · tickets at ${s.sell_through_pct}% of the house` : ' · tickets assume a full house — set an expected sell-through above') : '');
+        + (s.ticket_basis === 'past_average' ? ` · tickets at the past-show average (${fmtMoney(s.past_avg_tickets)})`
+           : s.ticket_basis === 'sell_through' ? ` · tickets at ${s.sell_through_pct}% of the house`
+           : (s.full_house_ticket_sales ? ' · tickets assume a full house — set an expected sell-through above' : ''));
       const approveInput = document.getElementById('ba-approve-total');
       if (approveInput && !approveInput.value) approveInput.value = s.suggested_total_budget;
     } else if (s.note) {
@@ -3740,9 +3742,49 @@ function drawSellThrough() {
     </div>
     <div class="text-xs text-muted mb-4">${compText}${st.source==='comparable' ? ' Using the average until you set your own.' : ''}</div>
     <div class="text-sm" id="ba-sell-result"></div>
-    <div class="text-xs text-muted mt-4">This is the ticket figure the suggested total budget uses. <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
+    ${pastRevenueHtml(d.past_revenue, st.category)}
+    <div class="mt-8" id="ba-basis"></div>
+    <div class="text-xs text-muted mt-4">The chosen figure is what the suggested total budget uses for tickets. <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
   </div>`;
   previewSellThrough();
+}
+function pastRevenueHtml(h, category) {
+  if (!h || !(h.shows||[]).length) return `<div class="text-xs text-muted mt-8">No finished ${escHtmlBB(category||'')} shows with ticket or concessions revenue on record yet.</div>`;
+  const rows = h.shows.map(x => `<tr><td class="text-xs">${escHtmlBB(x.name)} <span class="text-muted">${escHtmlBB(x.season||'')}</span></td><td class="text-xs" style="text-align:right">${x.tickets?fmtMoney(x.tickets):'<span class="text-muted">—</span>'}</td><td class="text-xs" style="text-align:right">${x.concessions?fmtMoney(x.concessions):'<span class="text-muted">not on record</span>'}</td></tr>`).join('');
+  return `<div class="mt-8"><div class="text-xs fw-600 mb-4">What past ${escHtmlBB(category||'')} shows took in</div>
+    <table style="width:100%;max-width:460px"><thead><tr><th class="text-xs" style="text-align:left">Show</th><th class="text-xs" style="text-align:right">Tickets</th><th class="text-xs" style="text-align:right">Concessions</th></tr></thead>
+    <tbody>${rows}<tr style="border-top:1px solid var(--border)"><td class="text-xs fw-600">Average</td><td class="text-xs fw-600" style="text-align:right">${h.avg_tickets!=null?fmtMoney(h.avg_tickets):'—'}</td><td class="text-xs fw-600" style="text-align:right">${h.avg_concessions!=null?fmtMoney(h.avg_concessions):'—'}${h.avg_concessions!=null && document.getElementById('ba-concessions') && !document.getElementById('ba-concessions').disabled ? ` <a href="#" onclick="event.preventDefault();document.getElementById('ba-concessions').value=${h.avg_concessions};toast('Concessions estimate set — click Save to keep it','info')">use</a>` : ''}</td></tr></tbody></table></div>`;
+}
+function effectiveTicketBasis() {
+  const g = window._tg; if (!g) return 'full_house';
+  const d = g.d, fh = tgFullHouse(d).amt, pct = currentSellPct(), avg = (d.past_revenue||{}).avg_tickets;
+  const sellOk = !!(fh && pct), chosen = d.ticket_basis_chosen;
+  if (chosen === 'past_average' && avg) return 'past_average';
+  if (chosen === 'sell_through' && sellOk) return 'sell_through';
+  if (sellOk) return 'sell_through';
+  if (avg) return 'past_average';
+  return 'full_house';
+}
+function drawTicketBasis() {
+  const g = window._tg; const el = document.getElementById('ba-basis'); if (!g || !el) return;
+  const d = g.d, fh = tgFullHouse(d).amt, pct = currentSellPct(), avg = (d.past_revenue||{}).avg_tickets;
+  const basis = effectiveTicketBasis(), edit = canEditSellThrough(g.p);
+  const opt = (val, label, amt, ok) => `<label class="text-sm flex flex-center gap-6" style="${ok?'cursor:pointer':'opacity:.5'}">
+      <input type="radio" name="ba-basis" value="${val}" ${basis===val?'checked':''} ${ok&&edit?'':'disabled'} onchange="saveTicketBasis('${val}')" style="width:auto"> ${label}: <strong>${amt!=null?fmtMoney(amt):'—'}</strong></label>`;
+  el.innerHTML = `<div class="text-xs fw-600 mb-4">Ticket sales to plan with</div>
+    ${opt('sell_through', `Full house × ${pct||'?'}% expected`, fh && pct ? fh*pct/100 : null, !!(fh && pct))}
+    ${opt('past_average', `Average of past shows${avg?` (${(d.past_revenue||{}).tickets_based_on})`:''}`, avg, !!avg)}
+    ${basis==='full_house' ? `<div class="text-xs" style="color:#b45309">Neither is available yet, so the suggestion uses a full house (${fmtMoney(fh||0)}).</div>` : ''}`;
+}
+async function saveTicketBasis(val) {
+  const g = window._tg;
+  try {
+    await api('PUT', `/productions/${g.p.id}/expected-sell-through`, {basis: val});
+    g.d.ticket_basis_chosen = val;
+    drawTicketBasis();
+    drawBudgetReality();
+    if (document.getElementById('ba-total-hint')) loadSuggestedTotalBudgetHint(g.p.id);
+  } catch(e) { toast(e.message, 'error'); }
 }
 function currentSellPct() {
   const g = window._tg; if (!g) return null;
@@ -3757,8 +3799,9 @@ function previewSellThrough() {
   const fh = tgFullHouse(g.d), pct = currentSellPct();
   el.innerHTML = fh.amt
     ? (pct ? `Expected ticket sales: <strong>${fmtMoney(fh.amt * pct / 100)}</strong> at ${pct}%${g.d.capacity ? ` (about ${Math.round(g.d.capacity*pct/100).toLocaleString()} paid tickets)` : ''}`
-           : `<span style="color:#b45309">No sell-through set, so the suggested budget assumes a full house (${fmtMoney(fh.amt)}).</span>`)
+           : `<span style="color:#b45309">No sell-through set yet.</span>`)
     : '';
+  drawTicketBasis();
   drawBudgetReality();
 }
 async function saveSellThrough(pid) {
@@ -3792,13 +3835,19 @@ function drawBudgetReality() {
   const costs = total - studioOff;
   const need = Math.max(0, Math.ceil((costs - g.other) / net));
   const needPct = need / d.capacity * 100;
-  const exp = currentSellPct();
+  let exp = currentSellPct();
+  const avgT = (d.past_revenue||{}).avg_tickets;
+  let expLabel = exp ? `the ${exp}% you expect to sell` : '';
+  if (effectiveTicketBasis() === 'past_average' && avgT && g.price > 0) {
+    exp = Math.round(avgT / g.price / d.capacity * 1000) / 10;   // past shows' average ticket sales, as a % of this house
+    expLabel = `past shows' average ticket sales (${fmtMoney(avgT)}, about ${exp}% of this house)`;
+  }
   let color = 'var(--ink2)', verdict = '';
   if (exp) {
     const left = d.capacity * exp / 100 * net + g.other - costs;
-    if (needPct > exp) { color = 'var(--red)'; verdict = `That's more than the ${exp}% you expect to sell — at ${exp}% you'd be about <strong>${fmtMoney(-left)} short</strong>.`; }
-    else if (needPct > exp - 10) { color = '#b45309'; verdict = `Close to the ${exp}% you expect to sell — only about <strong>${fmtMoney(left)}</strong> to spare at ${exp}%.`; }
-    else { color = 'var(--green)'; verdict = `Comfortably under the ${exp}% you expect to sell — about <strong>${fmtMoney(left)}</strong> to spare at ${exp}%.`; }
+    if (needPct > exp) { color = 'var(--red)'; verdict = `That's more than ${expLabel} — you'd be about <strong>${fmtMoney(-left)} short</strong>.`; }
+    else if (needPct > exp - 10) { color = '#b45309'; verdict = `Close to ${expLabel} — only about <strong>${fmtMoney(left)}</strong> to spare.`; }
+    else { color = 'var(--green)'; verdict = `Comfortably under ${expLabel} — about <strong>${fmtMoney(left)}</strong> to spare.`; }
   } else if (needPct > 100) { color = 'var(--red)'; verdict = 'More tickets than the house holds.'; }
   const bePct = Math.round(needPct);
   const defPct = exp || 70;
