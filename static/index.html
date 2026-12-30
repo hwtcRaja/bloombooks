@@ -3057,8 +3057,14 @@ async function renderBudgetApprovalTab() {
         <p class="text-xs text-muted mb-12">Money this show is expected to bring <em>in</em> — used only for the Suggested Total Budget calculation on this page. None of this counts as a cost, and it's not included in "hard costs total" above.</p>
         <div class="form-row">
           <div class="form-group"><label class="form-label">Estimated concessions revenue</label>
-            <input type="number" id="ba-concessions" class="form-input" value="${p.est_concessions||0}" step="0.01" ${locked||status==='pending_approval'?'disabled':''}>
+            <input type="number" id="ba-concessions" class="form-input" value="${p.est_concessions||0}" step="0.01" ${locked||status==='pending_approval'?'disabled':''} oninput="plannerIncomeInput('est_concessions', this.value)">
             <div class="text-xs text-muted mt-4" id="ba-concessions-hint"></div></div>
+          <div class="form-group"><label class="form-label">Estimated program ad sales</label>
+            <input type="number" id="ba-ads" class="form-input" value="${p.est_program_ads||0}" step="0.01" ${locked||status==='pending_approval'?'disabled':''} oninput="plannerIncomeInput('est_program_ads', this.value)">
+            <div class="text-xs text-muted mt-4" id="ba-ads-hint"></div></div>
+          <div class="form-group"><label class="form-label">Production sponsors / donations</label>
+            <input type="number" id="ba-sponsor" class="form-input" value="${p.est_sponsorships||0}" step="0.01" ${locked||status==='pending_approval'?'disabled':''} oninput="plannerIncomeInput('est_sponsorships', this.value)">
+            <div class="text-xs text-muted mt-4">Committed or expected from sponsors and donors for this show.</div></div>
           ${isRisingStarsCategory(p.category) ? `<div class="form-group">
             <label class="form-label">Enrollment revenue</label>
             ${p.rolecall_linked
@@ -3069,8 +3075,6 @@ async function renderBudgetApprovalTab() {
         <div id="ba-sellthrough" class="mb-12"><div class="text-xs text-muted">Estimated ticket sales: loading…</div></div>
         ${!locked && status!=='pending_approval' ? `<button class="btn btn-outline btn-sm" onclick="saveHardCosts(${p.id})">Save</button>` : (locked ? `<div class="text-xs text-muted">Locked (board-approved).</div>` : `<div class="text-xs text-muted">Locked while approval is pending.</div>`)}
       </div></div>
-
-    <div id="tg-box-ba"></div>
 
     <div class="card mb-16"><div class="card-header"><span class="card-title">Total budget &amp; approval</span></div>
       <div class="card-body">
@@ -3146,7 +3150,7 @@ async function renderBudgetApprovalTab() {
       <div class="card-body" id="conc-body"><div class="text-xs text-muted">Loading…</div></div></div>`;
 
   loadConcessionsEstimator(p.id);
-  loadTicketGoal(p, 'tg-box-ba');
+  loadTicketGoal(p, null);   // data for the sell-through box and budget planner; no card here
   if (approved) { _allocRows = []; renderAllocRows(); }
   else if (status==='draft' || status==='sent_back' || status==='pending_approval') { loadSuggestedTotalBudgetHint(p.id); }
   if (!locked && status!=='pending_approval') loadSuggestedConcessionsHint(p.id);
@@ -3482,7 +3486,7 @@ async function loadSuggestedConcessionsHint(pid) {
     const hintEl = document.getElementById('ba-concessions-hint');
     if (!hintEl) return;
     if (s.suggested) {
-      hintEl.innerHTML = `Comparable shows averaged ${fmtMoney(s.suggested)} (${s.based_on.join(', ')}). <a href="#" onclick="event.preventDefault();document.getElementById('ba-concessions').value=${s.suggested}">Use this</a>`;
+      hintEl.innerHTML = `Comparable shows averaged ${fmtMoney(s.suggested)} (${s.based_on.join(', ')}). <a href="#" onclick="event.preventDefault();document.getElementById('ba-concessions').value=${s.suggested};plannerIncomeInput('est_concessions', ${s.suggested})">Use this</a>`;
     } else {
       hintEl.textContent = '';
     }
@@ -3517,28 +3521,14 @@ async function loadSuggestedTotalBudgetHint(pid) {
         + (s.ticket_basis === 'past_average' ? ` · tickets at the past-show average (${fmtMoney(s.past_avg_tickets)})`
            : s.ticket_basis === 'sell_through' ? ` · tickets at ${s.sell_through_pct}% of the house`
            : (s.full_house_ticket_sales ? ' · tickets assume a full house — set an expected sell-through above' : ''));
-      hintEl.innerHTML = escHtmlBB(hintEl.textContent) + ` <a href="#" onclick="event.preventDefault();const b=document.getElementById('ba-sug-why');b.style.display=b.style.display==='none'?'block':'none'">How was this worked out?</a>` + suggestionBreakdownHtml(s);
-      const approveInput = document.getElementById('ba-approve-total');
-      if (approveInput && !approveInput.value) approveInput.value = s.suggested_total_budget;
+      // Only a fallback: once ticket prices and seats are in RoleCall the
+      // budget planner sets the suggestion instead.
+      if (window._tg && window._tg.price > 0 && window._tg.d.capacity) { drawPlannerSuggestion(); return; }
+      hintEl.textContent = hintEl.textContent + ' — set up ticket prices and performances in RoleCall to use the budget planner instead.';
     } else if (s.note) {
       hintEl.textContent = s.note;
     }
   } catch(e) { /* suggestion is a nicety, fail quietly */ }
-}
-
-function suggestionBreakdownHtml(s) {
-  const tix = s.ticket_estimate || 0, rev = s.revenue_estimate || 0, other = Math.max(0, rev - tix);
-  const tixHow = s.ticket_basis === 'past_average' ? 'average of past shows' : s.ticket_basis === 'sell_through' ? `full house × ${s.sell_through_pct}%` : 'full house';
-  const comps = (s.comparable_basis || []).map(c => `<tr><td class="text-xs">${escHtmlBB(c.name)} <span class="text-muted">${escHtmlBB(c.season||'')}</span></td><td class="text-xs" style="text-align:right">${fmtMoney(c.total_budget)}</td><td class="text-xs" style="text-align:right">${fmtMoney(c.actual_revenue||0)}</td><td class="text-xs" style="text-align:right">${c.budget_to_revenue_ratio ? c.budget_to_revenue_ratio.toFixed(2)+'×' : '—'}</td></tr>`).join('');
-  const ratios = (s.comparable_basis||[]).map(c => c.budget_to_revenue_ratio).filter(Boolean);
-  const avgRatio = ratios.length ? ratios.reduce((a,b)=>a+b,0)/ratios.length : null;
-  return `<div id="ba-sug-why" style="display:none;margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;color:var(--ink2)">
-    <div class="text-xs mb-6"><strong>1. Expected revenue: ${fmtMoney(rev)}</strong> = tickets ${fmtMoney(tix)} (${tixHow}) + concessions/other ${fmtMoney(other)}.</div>
-    ${s.comparable_avg_budget ? `<div class="text-xs mb-4"><strong>2. What similar shows spent: ${fmtMoney(s.comparable_avg_budget)}</strong> — ${s.comparable_scaled_by_revenue && avgRatio ? `past shows budgeted about <strong>${avgRatio.toFixed(2)}×</strong> what they took in, applied to this show's ${fmtMoney(rev)}` : 'plain average of their budgets'}:</div>
-    <table style="width:100%;max-width:460px" class="mb-6"><thead><tr><th class="text-xs" style="text-align:left">Show</th><th class="text-xs" style="text-align:right">Budget</th><th class="text-xs" style="text-align:right">Took in</th><th class="text-xs" style="text-align:right">Ratio</th></tr></thead><tbody>${comps}</tbody></table>` : ''}
-    <div class="text-xs"><strong>3. Suggested total: ${fmtMoney(s.suggested_total_budget)}</strong> = the average of ${s.comparable_avg_budget ? '1 and 2' : '1'}.</div>
-    ${avgRatio && avgRatio > 1 ? `<div class="text-xs mt-6" style="color:#b45309">Past shows spent more than they took in (donations and grants covered the gap), so this suggestion is about ${fmtMoney(s.suggested_total_budget - rev)} more than expected revenue. Use the planner below to set a total ticket sales can actually cover.</div>` : ''}
-  </div>`;
 }
 
 async function requestBudgetApproval(pid) {
@@ -3604,26 +3594,48 @@ function isRisingStarsCategory(c) { c = String(c||'').trim().toLowerCase(); retu
 function otherRevenueParts(entries, p) {
   const rs = isRisingStarsCategory(p && p.category);
   const parts = {};
-  let concLines = 0;
+  let concLines = 0, adLines = 0;
   (entries||[]).forEach(r => {
     if (r.exclude_from_total || TICKET_SOURCES.test(r.source||'')) return;
     const v = Math.max(r.expected||0, r.actual||0);
     const src = r.source || '';
     if (/^concessions/i.test(src)) { concLines += v; return; }
+    if (/sponsor|donation|grant|matching gift/i.test(src)) return;   // counted separately, see sponsorshipAmount
+    if (/^program ads/i.test(src)) { adLines += v; return; }
     if (/enrollment/i.test(src)) { if (rs) parts['enrollment'] = (parts['enrollment']||0) + v; return; }
     const key = /^concession card fees/i.test(src) ? 'concession card fees' : /program ads/i.test(src) ? 'program ads' : src.replace(/\s*\(RoleCall\)/i,'').toLowerCase();
     parts[key] = (parts[key]||0) + v;
   });
   const conc = Math.max(concLines, (p && p.est_concessions) || 0);
   if (conc) parts['concessions'] = conc;
+  const ads = Math.max(adLines, (p && p.est_program_ads) || 0);
+  if (ads) parts['program ads'] = ads;
   return parts;
+}
+// Sponsors, donations, grants: the higher of the Budget Approval estimate and
+// any such lines on the Revenue tab. Kept apart so it can show how much more
+// the show could spend or make because of them.
+function sponsorshipAmount(entries, p) {
+  const lines = (entries||[]).filter(r => !r.exclude_from_total && /sponsor|donation|grant|matching gift/i.test(r.source||''))
+    .reduce((s, r) => s + Math.max(r.expected||0, r.actual||0), 0);
+  return Math.max(lines, (p && p.est_sponsorships) || 0);
+}
+function plannerIncomeInput(field, val) {
+  const g = window._tg; if (!g) return;
+  g.p = Object.assign({}, g.p, {[field]: parseFloat(val) || 0});
+  const parts = otherRevenueParts(g.ents, g.p);
+  g.other = Object.values(parts).reduce((s,v)=>s+v, 0);
+  g.otherLabel = Object.keys(parts).filter(k => parts[k]).join(', ') || 'none yet';
+  g.sponsor = sponsorshipAmount(g.ents, g.p);
+  if (document.getElementById('bp-out')) drawBudgetPlanner();
 }
 function otherRevenueFromEntries(entries, p) {
   return Object.values(otherRevenueParts(entries, p)).reduce((s,v)=>s+v, 0);
 }
 
 async function loadTicketGoal(p, boxId, entries) {
-  const box = document.getElementById(boxId); if (!box) return;
+  const box = boxId ? document.getElementById(boxId) : null;
+  if (boxId && !box) return;
   try {
     const [d, ents] = await Promise.all([
       api('GET', `/productions/${p.id}/ticket-goal`),
@@ -3634,11 +3646,12 @@ async function loadTicketGoal(p, boxId, entries) {
     const paidTypes = (d.ticket_types||[]).filter(x => x.price > 0);
     const typeAvg = paidTypes.length ? paidTypes.reduce((s,x)=>s+x.price,0)/paidTypes.length : 0;
     const parts = otherRevenueParts(ents, p);
-    window._bp = null;
+    window._bp = null; window._bpPrefilled = false;
     window._tg = {
-      boxId, d, p, planned, studio: p.studio_charge || 0, other: otherRevenueFromEntries(ents, p),
+      boxId, d, p, ents, planned, studio: p.studio_charge || 0, other: otherRevenueFromEntries(ents, p),
+      sponsor: sponsorshipAmount(ents, p),
       otherLabel: Object.keys(parts).filter(k => parts[k]).join(', ') || 'none yet',
-      includeStudio: false,
+      includeStudio: true,
       price: Math.round((d.avg_sold_price || typeAvg || 0) * 100) / 100,
       priceSource: d.avg_sold_price ? 'average of tickets sold so far' : (paidTypes.length ? 'average of the ticket prices set up' : ''),
       goal: 0,
@@ -3646,14 +3659,15 @@ async function loadTicketGoal(p, boxId, entries) {
     drawTicketGoal();
     drawSellThrough();
     drawBudgetReality();
-  } catch(e) { box.innerHTML = ''; }
+  } catch(e) { if (box) box.innerHTML = ''; }
 }
 
 function tgCalc(g, goal) {
   const net = g.price * (1 - (g.d.fee_rate || 0));
   const costs = g.includeStudio ? g.planned : g.planned - g.studio;
-  const need = c => net > 0 ? Math.max(0, Math.ceil((costs + c - g.other) / net)) : null;
-  return {net, costs, need, be: need(0), maxProfit: g.d.capacity ? g.d.capacity * net + g.other - costs : null};
+  const other = g.other + (g.sponsor || 0);
+  const need = c => net > 0 ? Math.max(0, Math.ceil((costs + c - other) / net)) : null;
+  return {net, costs, need, be: need(0), maxProfit: g.d.capacity ? g.d.capacity * net + other - costs : null};
 }
 
 function drawTicketGoal() {
@@ -3721,7 +3735,7 @@ function drawTicketGoalResult() {
       <span style="color:var(--green)">■</span> sold · <span style="color:var(--amber)">┆</span> break even · <span style="color:var(--teal)">┃</span> goal${cap ? ' · right edge = full house' : ''}
     </div>
     ${cap ? `<div class="text-xs mb-8">If you sell <strong>50%</strong> of the house: ${atPct(.5)} · <strong>75%</strong>: ${atPct(.75)} · <strong>sell out</strong>: ${atPct(1)}</div>` : ''}
-    <div class="text-xs text-muted">Costs ${fmtMoney(c.costs)} (${g.includeStudio ? 'budget incl. studio use' : 'budget, not counting studio use'}) − other income ${fmtMoney(g.other)} (${escHtmlBB(g.otherLabel)}) = ${fmtMoney(Math.max(0,c.costs-g.other))} for tickets to cover, at ${fmtMoney(c.net)} per ticket after fees.</div>`;
+    <div class="text-xs text-muted">Costs ${fmtMoney(c.costs)} (${g.includeStudio ? 'budget incl. studio use' : 'budget, not counting studio use'}) − other income ${fmtMoney(g.other)} (${escHtmlBB(g.otherLabel)})${g.sponsor ? ` − sponsors/donations ${fmtMoney(g.sponsor)}` : ''} = ${fmtMoney(Math.max(0,c.costs-g.other))} for tickets to cover, at ${fmtMoney(c.net)} per ticket after fees.</div>`;
 }
 
 // ── Budget Approval: expected sell-through, reality check, max budget ───────
@@ -3740,7 +3754,16 @@ function canEditSellThrough(p) {
   return admin || (p.i_am_producer && (p.budget_approval_status||'draft') !== 'pending_approval');
 }
 
+function drawAdsHint() {
+  const g = window._tg, el = document.getElementById('ba-ads-hint'); if (!g || !el) return;
+  const h = g.d.past_revenue || {}, inp = document.getElementById('ba-ads');
+  if (h.avg_program_ads == null) { el.textContent = ''; return; }
+  const list = (h.shows||[]).filter(x => x.program_ads).map(x => `${escHtmlBB(x.name)} ${fmtMoney(x.program_ads)}`).join(', ');
+  el.innerHTML = `Past shows averaged ${fmtMoney(h.avg_program_ads)} (${list}).${inp && !inp.disabled ? ` <a href="#" onclick="event.preventDefault();document.getElementById('ba-ads').value=${h.avg_program_ads};plannerIncomeInput('est_program_ads', ${h.avg_program_ads})">Use this</a>` : ''}`;
+}
+
 function drawSellThrough() {
+  drawAdsHint();
   const g = window._tg; const el = document.getElementById('ba-sellthrough'); if (!g || !el) return;
   const d = g.d, st = d.sell_through || {}, fh = tgFullHouse(d), p = g.p;
   const pct = st.pct;
@@ -3765,16 +3788,16 @@ function drawSellThrough() {
     <div class="text-sm" id="ba-sell-result"></div>
     ${pastRevenueHtml(d.past_revenue, st.category)}
     <div class="mt-8" id="ba-basis"></div>
-    <div class="text-xs text-muted mt-4">The chosen figure is what the suggested total budget uses for tickets. <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
+    <div class="text-xs text-muted mt-4">The chosen figure sets where the budget planner's ticket slider starts.</div>
   </div>`;
   previewSellThrough();
 }
 function pastRevenueHtml(h, category) {
   if (!h || !(h.shows||[]).length) return `<div class="text-xs text-muted mt-8">No finished ${escHtmlBB(category||'')} shows with ticket or concessions revenue on record yet.</div>`;
-  const rows = h.shows.map(x => `<tr><td class="text-xs">${escHtmlBB(x.name)} <span class="text-muted">${escHtmlBB(x.season||'')}</span></td><td class="text-xs" style="text-align:right">${x.tickets?fmtMoney(x.tickets):'<span class="text-muted">—</span>'}</td><td class="text-xs" style="text-align:right">${x.concessions?fmtMoney(x.concessions):'<span class="text-muted">not on record</span>'}</td></tr>`).join('');
+  const rows = h.shows.map(x => `<tr><td class="text-xs">${escHtmlBB(x.name)} <span class="text-muted">${escHtmlBB(x.season||'')}</span></td><td class="text-xs" style="text-align:right">${x.tickets?fmtMoney(x.tickets):'<span class="text-muted">—</span>'}</td><td class="text-xs" style="text-align:right">${x.concessions?fmtMoney(x.concessions):'<span class="text-muted">not on record</span>'}</td><td class="text-xs" style="text-align:right">${x.program_ads?fmtMoney(x.program_ads):'<span class="text-muted">—</span>'}</td></tr>`).join('');
   return `<div class="mt-8"><div class="text-xs fw-600 mb-4">What past ${escHtmlBB(category||'')} shows took in</div>
-    <table style="width:100%;max-width:460px"><thead><tr><th class="text-xs" style="text-align:left">Show</th><th class="text-xs" style="text-align:right">Tickets</th><th class="text-xs" style="text-align:right">Concessions</th></tr></thead>
-    <tbody>${rows}<tr style="border-top:1px solid var(--border)"><td class="text-xs fw-600">Average</td><td class="text-xs fw-600" style="text-align:right">${h.avg_tickets!=null?fmtMoney(h.avg_tickets):'—'}</td><td class="text-xs fw-600" style="text-align:right">${h.avg_concessions!=null?fmtMoney(h.avg_concessions):'—'}${h.avg_concessions!=null && document.getElementById('ba-concessions') && !document.getElementById('ba-concessions').disabled ? ` <a href="#" onclick="event.preventDefault();document.getElementById('ba-concessions').value=${h.avg_concessions};toast('Concessions estimate set — click Save to keep it','info')">use</a>` : ''}</td></tr></tbody></table></div>`;
+    <table style="width:100%;max-width:460px"><thead><tr><th class="text-xs" style="text-align:left">Show</th><th class="text-xs" style="text-align:right">Tickets</th><th class="text-xs" style="text-align:right">Concessions</th><th class="text-xs" style="text-align:right">Program ads</th></tr></thead>
+    <tbody>${rows}<tr style="border-top:1px solid var(--border)"><td class="text-xs fw-600">Average</td><td class="text-xs fw-600" style="text-align:right">${h.avg_tickets!=null?fmtMoney(h.avg_tickets):'—'}</td><td class="text-xs fw-600" style="text-align:right">${h.avg_concessions!=null?fmtMoney(h.avg_concessions):'—'}${h.avg_concessions!=null && document.getElementById('ba-concessions') && !document.getElementById('ba-concessions').disabled ? ` <a href="#" onclick="event.preventDefault();document.getElementById('ba-concessions').value=${h.avg_concessions};plannerIncomeInput('est_concessions', ${h.avg_concessions});toast('Concessions estimate set — click Save to keep it','info')">use</a>` : ''}</td><td class="text-xs fw-600" style="text-align:right">${h.avg_program_ads!=null?fmtMoney(h.avg_program_ads):'—'}</td></tr></tbody></table></div>`;
 }
 function effectiveTicketBasis() {
   const g = window._tg; if (!g) return 'full_house';
@@ -3862,26 +3885,7 @@ function drawBudgetReality() {
     el.innerHTML = `<div class="text-xs text-muted mt-8">${!(net>0) ? 'Set up ticket prices in RoleCall' : 'Set up performances with seats in RoleCall'} to check the budget against ticket sales.</div>`;
     return;
   }
-  const studioOff = g.includeStudio ? 0 : g.studio;
   let line = '';
-  if (total) {
-    const costs = total - studioOff;
-    const need = Math.max(0, Math.ceil((costs - g.other) / net));
-    const needPct = need / d.capacity * 100;
-    const expT = baExpectedTickets();
-    let color = 'var(--ink2)', verdict = '';
-    if (need > d.capacity) { color = 'var(--red)'; verdict = `That's more seats than the ${d.capacity.toLocaleString()} across ${d.performances} performance${d.performances===1?'':'s'} — this total can't break even on tickets.`; }
-    else if (expT) {
-      const left = expT * net + g.other - costs;
-      if (need > expT) { color = 'var(--red)'; verdict = `You expect to sell about ${expT.toLocaleString()} — that's about <strong>${fmtMoney(-left)} short</strong>.`; }
-      else if (need > expT * 0.85) { color = '#b45309'; verdict = `You expect to sell about ${expT.toLocaleString()} — only about <strong>${fmtMoney(left)}</strong> to spare.`; }
-      else { color = 'var(--green)'; verdict = `You expect to sell about ${expT.toLocaleString()} — about <strong>${fmtMoney(left)}</strong> to spare.`; }
-    }
-    line = `<div class="mt-12" style="border-left:3px solid ${color};padding:6px 10px;background:var(--bg-subtle,#f8f8f8);border-radius:0 6px 6px 0">
-      <div class="text-sm">At ${totalWhat} <strong>${fmtMoney(total)}</strong> budget you need <strong>${need.toLocaleString()}</strong> paid tickets to break even — <strong style="color:${color}">${Math.round(needPct)}% of the house</strong>.</div>
-      ${verdict ? `<div class="text-xs mt-4">${verdict}</div>` : ''}
-    </div>`;
-  }
   const expT = baExpectedTickets();
   const prev = window._bp || {};
   window._bp = { tickets: prev.tickets != null ? Math.min(prev.tickets, d.capacity) : (expT != null ? Math.min(expT, d.capacity) : Math.round(d.capacity * 0.6)),
@@ -3889,7 +3893,8 @@ function drawBudgetReality() {
   el.innerHTML = line + `
     <div class="mt-12" style="border:1px solid var(--border);border-radius:8px;padding:12px">
       <div class="text-sm fw-600 mb-4">Budget planner</div>
-      <div class="text-xs text-muted mb-8">Drag to how many paid tickets you think you'll sell, and set the profit you want the show to make. It shows the most you can budget and still hit that${g.includeStudio ? '' : ' (cash)'}.</div>
+      <div class="text-xs text-muted mb-8">Drag to how many paid tickets you think you'll sell, and set the profit you want the show to make. It shows the most you can budget and still hit that. This is the suggested total budget.</div>
+      <label class="text-xs flex flex-center gap-6 mb-8" style="cursor:pointer"><input type="checkbox" style="width:auto" ${g.includeStudio?'checked':''} onchange="window._tg.includeStudio=this.checked;drawBudgetReality()"> Count studio use (${fmtMoney(g.studio)}) as a cost</label>
       <div class="flex flex-center gap-8 mb-4"><span class="text-sm">Paid tickets: <strong id="bp-tix-label"></strong></span></div>
       <input type="range" id="bp-tix" min="0" max="${d.capacity}" step="5" value="${window._bp.tickets}" style="width:100%" oninput="window._bp.tickets=+this.value;drawBudgetPlanner()">
       <div class="flex text-xs text-muted" style="justify-content:space-between"><span>0</span>${expT ? `<span>expected ≈ ${expT.toLocaleString()}</span>` : ''}<span>sell-out ${d.capacity.toLocaleString()}</span></div>
@@ -3907,10 +3912,12 @@ function budgetPlannerCalc() {
   const net = g.price * (1 - (d.fee_rate || 0));
   const tickets = bp.tickets * net;
   const studioOff = g.includeStudio ? 0 : g.studio;
-  const income = tickets + g.other;
+  const sponsor = g.sponsor || 0;
+  const income = tickets + g.other + sponsor;
   const maxTotal = Math.max(0, Math.floor((income - bp.cushion + studioOff) / 50) * 50);
+  const maxNoSponsor = Math.max(0, Math.floor((income - sponsor - bp.cushion + studioOff) / 50) * 50);
   const hard = (g.p.license_cost||0) + (g.p.venue_rate||0) + (g.p.studio_charge||0);
-  return {net, tickets, income, maxTotal, hard, depts: maxTotal - hard, studioOff};
+  return {net, tickets, income, maxTotal, maxNoSponsor, sponsor, hard, depts: maxTotal - hard, studioOff};
 }
 
 function drawBudgetPlanner() {
@@ -3927,7 +3934,8 @@ function drawBudgetPlanner() {
   el.innerHTML = `<table style="width:100%;max-width:480px">
       ${row('Ticket sales', fmtMoney(c.tickets), `${bp.tickets.toLocaleString()} × ${fmtMoney(c.net)} after fees`)}
       ${row('Other income', fmtMoney(g.other), escHtmlBB(g.otherLabel))}
-      ${c.studioOff ? row('Studio use', '+' + fmtMoney(c.studioOff), "HWTC's own space, not a cash cost") : ''}
+      ${c.sponsor ? row('Sponsors / donations', fmtMoney(c.sponsor)) : ''}
+      ${c.studioOff ? row('Studio use', '+' + fmtMoney(c.studioOff), "not counted as a cost") : ''}
       ${bp.cushion ? row('Profit goal', '−' + fmtMoney(bp.cushion)) : ''}
       <tr><td colspan="2" style="border-top:1px solid var(--border)"></td></tr>
       ${row(bp.cushion ? `Most you can budget and make ${fmtMoney(bp.cushion)}` : 'Most you can budget and break even', fmtMoney(c.maxTotal), '', true)}
@@ -3935,8 +3943,19 @@ function drawBudgetPlanner() {
       ${row('&nbsp;&nbsp;Left for departments', `<span style="color:${c.depts<0?'var(--red)':'inherit'}">${fmtMoney(c.depts)}</span>`, '', true)}
     </table>
     ${c.depts < 0 ? `<div class="text-xs mt-4" style="color:var(--red)">At this many tickets, sales don't even cover the hard costs.</div>` : ''}
-    ${profitAtCur != null ? `<div class="text-sm mt-8" style="padding:6px 10px;border-radius:6px;background:${profitAtCur>=0?'var(--green-bg)':'#fee2e2'}">With a <strong>${fmtMoney(curTotal)}</strong> total and ${bp.tickets.toLocaleString()} tickets, the show would <strong style="color:${profitAtCur>=0?'var(--green)':'var(--red)'}">${profitAtCur>=0?'make':'lose'} ${fmtMoney(Math.abs(profitAtCur))}</strong>${g.includeStudio?'':' in cash'}.</div>` : ''}
+    ${c.sponsor ? `<div class="text-xs mt-4">Sponsors and donations add <strong>${fmtMoney(c.sponsor)}</strong>: without them the most you could budget is ${fmtMoney(c.maxNoSponsor)}.</div>` : ''}
+    ${profitAtCur != null ? `<div class="text-sm mt-8" style="padding:6px 10px;border-radius:6px;background:${profitAtCur>=0?'var(--green-bg)':'#fee2e2'}">With a <strong>${fmtMoney(curTotal)}</strong> total and ${bp.tickets.toLocaleString()} tickets, the show would <strong style="color:${profitAtCur>=0?'var(--green)':'var(--red)'}">${profitAtCur>=0?'make':'lose'} ${fmtMoney(Math.abs(profitAtCur))}</strong>${g.includeStudio?'':' (not counting studio use)'}${c.sponsor ? ` — ${profitAtCur - c.sponsor >= 0 ? 'make ' + fmtMoney(profitAtCur - c.sponsor) : 'lose ' + fmtMoney(Math.abs(profitAtCur - c.sponsor))} without sponsors/donations` : ''}.</div>` : ''}
     ${inp && !inp.disabled ? `<button class="btn btn-outline btn-sm mt-8" onclick="useMaxBudget()">Use ${fmtMoney(c.maxTotal)} as the total</button>` : ''}`;
+  drawPlannerSuggestion();
+}
+// The suggested total budget is whatever the planner says: the most the show
+// can spend at the expected ticket sales and still hit the profit goal.
+function drawPlannerSuggestion() {
+  const g = window._tg, hint = document.getElementById('ba-total-hint'); if (!g || !hint || !window._bp) return;
+  const c = budgetPlannerCalc(), bp = window._bp, d = g.d;
+  hint.innerHTML = `<span class="text-sm" style="color:var(--ink2)">Suggested total budget: <strong>${fmtMoney(c.maxTotal)}</strong></span> — from the planner below: ${bp.tickets.toLocaleString()} paid tickets (${Math.round(bp.tickets/d.capacity*100)}% of the house), ${bp.cushion ? fmtMoney(bp.cushion) + ' profit' : 'breaking even'}${c.sponsor ? `, including ${fmtMoney(c.sponsor)} from sponsors/donations` : ''}${g.includeStudio ? '' : ', studio use not counted'}.`;
+  const ap = document.getElementById('ba-approve-total');
+  if (ap && !ap.value && !g.p.budget_requested_total && !window._bpPrefilled) { ap.value = c.maxTotal; window._bpPrefilled = true; }
 }
 function useMaxBudget() {
   const inp = baTotalInput(); if (!inp) return;
@@ -3995,8 +4014,10 @@ async function saveHardCosts(pid) {
   const license_cost = parseFloat(document.getElementById('ba-license').value||0);
   const venue_rate = parseFloat(document.getElementById('ba-venue').value||0);
   const est_concessions = parseFloat(document.getElementById('ba-concessions').value||0);
+  const est_program_ads = parseFloat((document.getElementById('ba-ads')||{}).value||0);
+  const est_sponsorships = parseFloat((document.getElementById('ba-sponsor')||{}).value||0);
   try {
-    await api('PUT', `/productions/${pid}/hard-costs`, {license_cost, venue_rate, est_concessions});
+    await api('PUT', `/productions/${pid}/hard-costs`, {license_cost, venue_rate, est_concessions, est_program_ads, est_sponsorships});
     toast('Hard costs saved', 'success');
     const prods = await api('GET', '/productions');
     _currentProd = prods.find(x=>x.id===pid);
