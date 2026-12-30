@@ -2501,6 +2501,7 @@ function productionRowHtml(p) {
         <div class="flex gap-4 mt-4 flex-wrap">
           ${p.status!=='active'?`<span class="badge badge-denied">${p.status}</span>`:''}
           ${p.category?`<span class="badge badge-treasurer">${p.category}</span>`:''}
+          ${!(p.rc_link && p.rc_link.found) ? `<span class="text-xs" style="color:#b45309" title="${p.rc_link?'Its RoleCall production is missing':'Not linked to a RoleCall production'}">${p.rc_link?'RC missing':'not in RoleCall'}</span>` : ''}
           ${_prodF.sort!=='season'?`<span class="text-xs text-muted">${p.season||''}</span>`:''}
         </div></td>
       <td class="text-sm">${p.first_performance_date ? fmtDate(p.first_performance_date) : '<span class="text-muted">—</span>'}</td>
@@ -2749,6 +2750,14 @@ async function openProductionDetail(pid) {
   } catch(e) { toast(e.message,'error'); }
 }
 
+function rcLinkBadge(p, withAction) {
+  const l = p.rc_link;
+  const canLink = ['admin','treasurer','president','resident_producer'].includes(currentUser.role) && !p.hard_costs_locked;
+  if (l && l.found) return `<span class="badge" style="background:var(--green-bg);color:var(--green)" title="Schedule, tickets, concessions and enrollment come from this RoleCall production">\u25cf RoleCall: ${escHtmlBB(l.name)}${l.full?'':' (enrollment only)'}</span>`;
+  if (l && !l.found) return `<span class="badge" style="background:#fee2e2;color:var(--red)" title="RoleCall id ${escHtmlBB(l.id)}">RoleCall production missing</span>${withAction&&canLink?` <a href="#" class="text-xs" onclick="event.preventDefault();showLinkLicensingModal(${p.id})">Re-link</a>`:''}`;
+  return `<span class="badge" style="background:var(--cream2,#eee);color:var(--ink3)">Not linked to RoleCall</span>${withAction&&canLink?` <a href="#" class="text-xs" onclick="event.preventDefault();showLinkLicensingModal(${p.id})">Link</a>`:''}`;
+}
+
 function renderProductionDetail() {
   const p = _currentProd;
   const deptBudgetTotal = deptOnly(p.budgets).reduce((s,b)=>s+b.total_amount,0);
@@ -2771,6 +2780,7 @@ function renderProductionDetail() {
         <div>
           <span class="badge ${p.status==='active'?'badge-approved':'badge-denied'}">${p.status}</span>
           <span class="text-xs text-muted ml-8">${p.season}</span>
+          <div class="mt-4">${rcLinkBadge(p, true)}</div>
         </div>
         <div style="margin-left:auto;text-align:right">
           <div class="fw-600">${fmtMoney(totalBudget)} total</div>
@@ -3666,7 +3676,16 @@ function studioEventsHtml(d) {
   const exLabels = {cancelled:'cancelled', external:'marked external', offsite:'at another location', no_times:'counted but have no start/end time (0 hrs)'};
   const exText = Object.keys(ex).map(k => `${ex[k]} ${exLabels[k]||k}`).join(' · ');
   const rows = (d.studio_events||[]).map(e => `<tr><td class="text-xs">${e.date?fmtDate(e.date):''}</td><td class="text-xs">${escHtmlBB(e.name)}</td><td class="text-xs">${e.start&&e.end?`${e.start}\u2013${e.end}`:'<span style="color:#b45309">no times</span>'}</td><td class="text-xs" style="text-align:right">${e.hours}</td></tr>`).join('');
+  const link = d.rc_production_id ? `<div class="text-xs mb-8">${d.rc_production_found
+      ? `Linked to RoleCall production <strong>${escHtmlBB(d.rc_production_name)}</strong> · ${d.calendar_event_count||0} event${d.calendar_event_count===1?'':'s'} on its calendar`
+      : `<span style="color:var(--red)">Linked to a RoleCall production that no longer exists (id ${escHtmlBB(d.rc_production_id)}). Re-link it from the Budget Approval tab.</span>`}</div>` : '';
+  const why = !(d.studio_events||[]).length ? (d.read_error
+      ? `<div class="text-xs mb-8" style="color:var(--red)">Couldn't read the RoleCall calendar: ${escHtmlBB(d.read_error)}</div>`
+      : (d.rc_production_found && !d.calendar_event_count
+          ? `<div class="text-xs mb-8" style="color:#b45309">This production has no events on its RoleCall calendar. Add rehearsals to the production in RoleCall (events need this production selected), then pull again.</div>`
+          : (d.offsite_locations && d.offsite_locations.length ? `<div class="text-xs mb-8" style="color:#b45309">Every event has a location that isn't the studio (${d.offsite_locations.map(escHtmlBB).join(', ')}). If those are the studio, change the location to HWTC in RoleCall.</div>` : ''))) : '';
   return `<div class="mt-12" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+    ${link}${why}
     <div class="text-sm mb-8"><strong>${(d.studio_events||[]).length}</strong> studio events on the RoleCall calendar · <strong>${d.studio_total_hours}</strong> hrs total over <strong>${d.rehearsal_weeks_computed||0}</strong> weeks = <strong>${d.rehearsal_weekly_hours}</strong> hrs/week</div>
     ${exText ? `<div class="text-xs text-muted mb-8">Left out or flagged: ${exText}</div>` : ''}
     <div style="max-height:260px;overflow:auto"><table style="width:100%"><thead><tr><th class="text-xs" style="text-align:left">Date</th><th class="text-xs" style="text-align:left">Event</th><th class="text-xs" style="text-align:left">Time</th><th class="text-xs" style="text-align:right">Hrs</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="text-xs text-muted">No studio events found.</td></tr>'}</tbody></table></div>
