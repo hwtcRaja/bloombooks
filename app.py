@@ -702,6 +702,7 @@ def init_db():
         ("bb_productions",       "rehearsal_weeks",            "REAL DEFAULT 0"),
         ("bb_productions",       "rehearsal_hours_per_session","REAL DEFAULT 0"),
         ("bb_productions",       "rehearsal_weekly_hours",     "REAL DEFAULT 0"),
+        ("bb_productions",       "expected_sell_through",      "REAL"),
         ("bb_productions",       "studio_charge",              "REAL DEFAULT 0"),
         ("bb_productions",       "hard_costs_locked",          "INTEGER DEFAULT 0"),
         ("bb_productions",       "hard_costs_total",           "REAL DEFAULT 0"),
@@ -4168,20 +4169,14 @@ def link_production_to_rc_production(pid):
     log_action(u['id'], 'linked_production_to_rc_production', 'production', pid, rc_prod['name'])
     return jsonify({'ok': True, 'studio_charge': studio})
 
-@app.route('/api/productions/<int:pid>/ticket-goal', methods=['GET'])
-def get_ticket_goal_data(pid):
-    """Ticket pricing and house size from RoleCall ticketing (shared database),
-    for the break-even / ticket-goal slider. Costs and other revenue are
-    worked out on the page from the show's budget and revenue lines."""
-    err = require_auth()
-    if err: return err
-    conn = get_db()
-    prod = conn.execute('SELECT source_rc_production_id FROM bb_productions WHERE id=%s', (pid,)).fetchone()
-    rc_id = prod and prod['source_rc_production_id']
-    out = {'linked': bool(rc_id), 'ticket_types': [], 'performances': 0, 'capacity': 0,
-           'paid_sold': 0, 'comps': 0, 'avg_sold_price': None, 'charge_service_fee': False, 'fee_rate': 0.03}
+def _rc_ticket_stats(conn, rc_id):
+    """Ticket prices, house size and sales for one RoleCall production, read
+    straight from RoleCall's ticketing tables (shared database)."""
+    out = {'ticket_types': [], 'performances': 0, 'capacity': 0, 'paid_sold': 0, 'comps': 0,
+           'paid_cents': 0, 'avg_sold_price': None, 'charge_service_fee': False, 'fee_rate': 0.03,
+           'last_performance': None}
     if not rc_id:
-        conn.close(); return jsonify(out)
+        return out
     try:
         types = conn.execute('''SELECT DISTINCT tt.id, tt.name, tt.price_cents FROM ticket_types tt
             LEFT JOIN performance_ticket_types ptt ON ptt.ticket_type_id = tt.id
@@ -4189,7 +4184,7 @@ def get_ticket_goal_data(pid):
             WHERE COALESCE(tt.active, TRUE) AND (tt.production_id=%s OR pf.production_id=%s)''', (rc_id, rc_id)).fetchall()
         out['ticket_types'] = sorted([{'name': t['name'], 'price': (t['price_cents'] or 0) / 100.0} for t in types],
                                      key=lambda x: -x['price'])
-        perfs = conn.execute('''SELECT pf.id, pf.ga_capacity, pf.reserved_seating, sm.capacity AS map_capacity,
+        perfs = conn.execute('''SELECT pf.id, pf.performance_date, pf.ga_capacity, pf.reserved_seating, sm.capacity AS map_capacity,
                 (SELECT COUNT(*) FROM seat_map_seats s WHERE s.seat_map_id = pf.seat_map_id AND COALESCE(s.active, TRUE)) AS map_seats
             FROM performances pf LEFT JOIN seat_maps sm ON sm.id = pf.seat_map_id
             WHERE pf.production_id=%s AND COALESCE(pf.status,'') NOT IN ('cancelled')''', (rc_id,)).fetchall()
@@ -4201,15 +4196,17 @@ def get_ticket_goal_data(pid):
             else:
                 cap += int(pf['ga_capacity'] or pf['map_capacity'] or pf['map_seats'] or 0)
         out['capacity'] = cap
+        dates = sorted(str(pf['performance_date'])[:10] for pf in perfs if pf['performance_date'])
+        out['last_performance'] = dates[-1] if dates else None
         real = "o.status='completed' AND COALESCE(o.sale_channel,'public') <> 'test'"
         t = conn.execute(f'''SELECT COUNT(*) FILTER (WHERE COALESCE(t.price_cents,0) > 0) AS paid,
                 COUNT(*) FILTER (WHERE COALESCE(t.price_cents,0) = 0) AS comps,
                 COALESCE(SUM(t.price_cents) FILTER (WHERE COALESCE(t.price_cents,0) > 0),0) AS paid_cents
             FROM tickets t JOIN ticket_orders o ON o.id=t.ticket_order_id JOIN performances pf ON pf.id=t.performance_id
             WHERE pf.production_id=%s AND {real}''', (rc_id,)).fetchone()
-        out['paid_sold'] = int(t['paid'] or 0); out['comps'] = int(t['comps'] or 0)
+        out['paid_sold'] = int(t['paid'] or 0); out['comps'] = int(t['comps'] or 0); out['paid_cents'] = int(t['paid_cents'] or 0)
         if out['paid_sold']:
-            out['avg_sold_price'] = round(int(t['paid_cents']) / out['paid_sold'] / 100.0, 2)
+            out['avg_sold_price'] = round(out['paid_cents'] / out['paid_sold'] / 100.0, 2)
         f = conn.execute(f'''SELECT COALESCE(SUM(o.square_fee_cents),0) AS sq, COALESCE(SUM(o.total_cents),0) AS tot
             FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id
             WHERE pf.production_id=%s AND {real} AND o.square_fee_cents IS NOT NULL''', (rc_id,)).fetchone()
@@ -4221,10 +4218,107 @@ def get_ticket_goal_data(pid):
             out['fee_rate'] = round(int(f['sq']) / int(f['tot']), 4)   # what Square actually took on this show
     except Exception as e:
         conn.rollback()
-        app.logger.warning(f'ticket-goal read failed for {pid}: {e}')
+        app.logger.warning(f'RoleCall ticket stats failed for {rc_id}: {e}')
         out['error'] = 'Could not read RoleCall ticketing'
+    return out
+
+
+def _comparable_sell_through(conn, prod, limit=3):
+    """How full past same-category shows actually got: paid tickets sold ÷
+    seats, from RoleCall ticketing. Only finished runs count (last
+    performance before today) so a show still selling doesn't drag it down."""
+    category = prod.get('category')
+    if not category:
+        return {'shows': [], 'avg_pct': None, 'category': None}
+    today_s = date.today().isoformat()
+    rows = conn.execute('''SELECT id, name, season, source_rc_production_id FROM bb_productions
+        WHERE category=%s AND id<>%s AND source_rc_production_id IS NOT NULL ORDER BY id DESC LIMIT 12''',
+        (category, prod['id'])).fetchall()
+    shows = []
+    for r in rows:
+        st = _rc_ticket_stats(conn, r['source_rc_production_id'])
+        if not st['capacity'] or not st['paid_sold'] or not st['last_performance'] or st['last_performance'] >= today_s:
+            continue
+        shows.append({'name': r['name'], 'season': r['season'], 'paid_sold': st['paid_sold'], 'capacity': st['capacity'],
+                      'pct': round(st['paid_sold'] / st['capacity'] * 100, 1), 'avg_price': st['avg_sold_price']})
+        if len(shows) >= limit:
+            break
+    avg = round(sum(x['pct'] for x in shows) / len(shows), 1) if shows else None
+    return {'shows': shows, 'avg_pct': avg, 'category': category}
+
+
+def _sell_through_for(conn, prod):
+    """The sell-through % to plan with: what was set on this show, else the
+    comparable average. Returns (pct or None, source, comparables)."""
+    comps = _comparable_sell_through(conn, prod)
+    if prod.get('expected_sell_through') not in (None, ''):
+        return float(prod['expected_sell_through']), 'set', comps
+    if comps['avg_pct'] is not None:
+        return comps['avg_pct'], 'comparable', comps
+    return None, 'none', comps
+
+
+@app.route('/api/productions/<int:pid>/ticket-goal', methods=['GET'])
+def get_ticket_goal_data(pid):
+    """Ticket pricing, house size and how full comparable shows got, for the
+    break-even / ticket-goal tools. Costs and other revenue are worked out on
+    the page from the show's budget and revenue lines."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    prod = conn.execute('SELECT * FROM bb_productions WHERE id=%s', (pid,)).fetchone()
+    if not prod:
+        conn.close(); return jsonify({'error': 'Not found'}), 404
+    prod = dict(prod)
+    rc_id = prod.get('source_rc_production_id')
+    out = _rc_ticket_stats(conn, rc_id)
+    out['linked'] = bool(rc_id)
+    pct, source, comps = _sell_through_for(conn, prod)
+    out['sell_through'] = {'pct': pct, 'source': source, 'comparables': comps['shows'],
+                           'comparable_avg_pct': comps['avg_pct'], 'category': comps['category']}
+    out['est_ticket_sales'] = prod.get('est_ticket_sales') or 0
+    out['est_concessions'] = prod.get('est_concessions') or 0
+    out['rising_stars'] = _is_rising_stars_category(prod.get('category'))
     conn.close()
     return jsonify(out)
+
+
+@app.route('/api/productions/<int:pid>/expected-sell-through', methods=['PUT'])
+def set_expected_sell_through(pid):
+    """Set (or clear, with null) the % of the house this show plans to sell.
+    Producers and production admins; locked once the budget is approved
+    (and, while approval is pending, open only to the approvers)."""
+    u, err = None, require_auth()
+    if err: return err
+    u = current_user()
+    conn = get_db()
+    prod = conn.execute('SELECT * FROM bb_productions WHERE id=%s', (pid,)).fetchone()
+    if not prod:
+        conn.close(); return jsonify({'error': 'Not found'}), 404
+    prod = dict(prod)
+    is_producer = conn.execute('''SELECT 1 FROM bb_production_members WHERE production_id=%s AND user_id=%s
+        AND member_role='producer' ''', (pid, u['id'])).fetchone()
+    if u['role'] not in PRODUCTION_ADMIN_ROLES and not is_producer:
+        conn.close(); return jsonify({'error': 'Not allowed'}), 403
+    if prod.get('board_approved'):
+        conn.close(); return jsonify({'error': 'The budget is already approved'}), 409
+    # While approval is pending only the approvers can still adjust it.
+    if prod.get('budget_approval_status') == 'pending_approval' and u['role'] not in PRODUCTION_ADMIN_ROLES:
+        conn.close(); return jsonify({'error': 'Locked while approval is pending'}), 409
+    v = (request.json or {}).get('pct')
+    if v in (None, ''):
+        val = None
+    else:
+        try:
+            val = float(v)
+        except (TypeError, ValueError):
+            conn.close(); return jsonify({'error': 'Enter a percentage'}), 400
+        if not (1 <= val <= 100):
+            conn.close(); return jsonify({'error': 'Use a percentage from 1 to 100'}), 400
+    conn.execute('UPDATE bb_productions SET expected_sell_through=%s WHERE id=%s', (val, pid))
+    conn.commit(); conn.close()
+    log_action(u['id'], 'set_expected_sell_through', 'production', pid, str(val))
+    return jsonify({'ok': True, 'pct': val})
 
 @app.route('/api/productions/<int:pid>/rc-studio-schedule', methods=['GET'])
 def get_rc_studio_schedule(pid):
@@ -5201,7 +5295,20 @@ def get_suggested_total_budget(pid):
     prod = dict(prod)
     category = prod.get('category')
 
-    revenue_estimate = (prod.get('est_ticket_sales') or 0) + (prod.get('est_concessions') or 0)
+    # Ticket sales at a realistic sell-through, not a sold-out run. The
+    # licensing-request estimate (price x seats x shows) is a full house; if
+    # there isn't one, build the full-house figure from RoleCall ticketing.
+    full_house = prod.get('est_ticket_sales') or 0
+    full_house_source = 'licensing request' if full_house else None
+    if not full_house and prod.get('source_rc_production_id'):
+        st = _rc_ticket_stats(conn, prod['source_rc_production_id'])
+        paid_types = [t['price'] for t in st['ticket_types'] if t['price'] > 0]
+        if st['capacity'] and paid_types:
+            full_house = round(st['capacity'] * (sum(paid_types) / len(paid_types)), 2)
+            full_house_source = 'RoleCall ticket prices x seats'
+    sell_pct, sell_source, sell_comps = _sell_through_for(conn, prod)
+    ticket_estimate = round(full_house * sell_pct / 100.0, 2) if (full_house and sell_pct) else full_house
+    revenue_estimate = (ticket_estimate or 0) + (prod.get('est_concessions') or 0)
     if _is_rising_stars_category(category):
         rc_line = rolecall_revenue_line(conn, pid)
         if rc_line and rc_line.get('available', True):
@@ -5221,6 +5328,13 @@ def get_suggested_total_budget(pid):
             rc_line_c = rolecall_revenue_line(conn, c['id'])
             if rc_line_c:
                 actual_rev += rc_line_c['actual']
+            # ticket sales / concessions that live in RoleCall, not typed in
+            try:
+                _te, t_act, t_any = rolecall_ticket_totals(conn, c['id'])
+                if t_any:
+                    actual_rev += t_act
+            except Exception:
+                pass
             c['actual_revenue'] = round(actual_rev, 2)
             c['budget_to_revenue_ratio'] = round(c['total_budget'] / actual_rev, 4) if actual_rev > 0 else None
         if comps_basis:
@@ -5242,6 +5356,11 @@ def get_suggested_total_budget(pid):
     return jsonify({
         'suggested_total_budget': suggested,
         'revenue_estimate': revenue_estimate,
+        'ticket_estimate': ticket_estimate or 0,
+        'full_house_ticket_sales': full_house or 0,
+        'full_house_source': full_house_source,
+        'sell_through_pct': sell_pct,
+        'sell_through_source': sell_source,
         'comparable_avg_budget': comp_avg,
         'comparable_scaled_by_revenue': scaled_by_revenue,
         'comparable_basis': comps_basis,
