@@ -3059,14 +3059,14 @@ async function renderBudgetApprovalTab() {
           <div class="form-group"><label class="form-label">Estimated concessions revenue</label>
             <input type="number" id="ba-concessions" class="form-input" value="${p.est_concessions||0}" step="0.01" ${locked||status==='pending_approval'?'disabled':''}>
             <div class="text-xs text-muted mt-4" id="ba-concessions-hint"></div></div>
-          <div class="form-group">
+          ${isRisingStarsCategory(p.category) ? `<div class="form-group">
             <label class="form-label">Enrollment revenue</label>
             ${p.rolecall_linked
               ? `<div class="form-input" style="background:var(--bg-subtle,#f8f8f8);display:flex;align-items:center">${fmtMoney(p.rolecall_revenue_expected||0)} <span class="text-xs text-muted" style="margin-left:6px">(live from RoleCall)</span></div>`
               : `<div class="form-input" style="background:var(--bg-subtle,#f8f8f8);display:flex;align-items:center;justify-content:space-between;color:var(--ink3)">Not linked to RoleCall <a href="#" onclick="event.preventDefault();showRoleCallLinkModal(${p.id})" style="margin-left:8px">Link now</a></div>`}
-          </div>
+          </div>` : ''}
         </div>
-        <div class="text-xs text-muted mb-8">Estimated ticket sales (from RoleCall): <span class="fw-600">${fmtMoney(p.est_ticket_sales||0)}</span> · <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
+        <div id="ba-sellthrough" class="mb-12"><div class="text-xs text-muted">Estimated ticket sales: loading…</div></div>
         ${!locked && status!=='pending_approval' ? `<button class="btn btn-outline btn-sm" onclick="saveHardCosts(${p.id})">Save</button>` : (locked ? `<div class="text-xs text-muted">Locked (board-approved).</div>` : `<div class="text-xs text-muted">Locked while approval is pending.</div>`)}
       </div></div>
 
@@ -3084,10 +3084,12 @@ async function renderBudgetApprovalTab() {
         ${approved ? `
         <div class="text-sm mt-12">Total budget: <span class="fw-600">${fmtMoney(p.total_budget||0)}</span>${p.board_approved_at?` — approved ${fmtDate(p.board_approved_at)}`:''}</div>
         <div class="text-sm mt-4" id="ba-remaining">Remaining balance for departments: <span class="fw-600">${fmtMoney(remaining)}</span></div>
+        <div id="ba-reality"></div>
         ` : ''}
 
         ${(status==='draft' || status==='sent_back') && !approved ? `
         <div class="text-xs text-muted mt-12" id="ba-total-hint">Loading suggested budget…</div>
+        <div id="ba-reality"></div>
         <button class="btn btn-primary btn-sm mt-8" onclick="requestBudgetApproval(${p.id})" ${!hardCostsTotal?'disabled title="Save hard costs first"':''}>Request budget approval</button>
         <div class="text-xs text-muted mt-8">Sends a request to the Resident Producer (or Treasurer/President) to set the total budget and approve. You can't set the overall total budget yourself.</div>
         ` : ''}
@@ -3102,8 +3104,9 @@ async function renderBudgetApprovalTab() {
         </div>
         ${canApprove ? `
         <div class="text-xs text-muted mt-12" id="ba-total-hint">Loading suggested budget…</div>
+        <div id="ba-reality"></div>
         <div class="form-group mt-8"><label class="form-label">Total budget to approve <span class="text-xs text-muted">(must be at least the hard costs total, ${fmtMoney(hardCostsTotal)})</span></label>
-          <input type="number" id="ba-approve-total" class="form-input" step="0.01" value="${p.total_budget||''}"></div>
+          <input type="number" id="ba-approve-total" class="form-input" step="0.01" value="${p.total_budget||''}" oninput="drawBudgetReality()"></div>
         <div class="flex" style="gap:8px">
           <button class="btn btn-primary btn-sm" onclick="approveBudgetRequest(${p.id})">Approve</button>
           <button class="btn btn-outline btn-sm" onclick="showSendBackBudgetModal(${p.id})">Send back for adjustments</button>
@@ -3494,6 +3497,8 @@ function budgetStatusLabel(p) {
 async function loadSuggestedTotalBudgetHint(pid) {
   try {
     const s = await api('GET', `/productions/${pid}/suggested-total-budget`);
+    window._baSuggested = s;
+    setTimeout(drawBudgetReality, 0);
     const hintEl = document.getElementById('ba-total-hint');
     if (!hintEl) return;
     if (s.suggested_total_budget) {
@@ -3505,7 +3510,8 @@ async function loadSuggestedTotalBudgetHint(pid) {
           : `avg of last ${s.comparable_basis.length} comparable show${s.comparable_basis.length!==1?'s':''} ${fmtMoney(s.comparable_avg_budget)}`;
         parts.push(compLabel);
       }
-      hintEl.textContent = `Suggested total budget: ${fmtMoney(s.suggested_total_budget)} (from ${parts.join(' and ')})`;
+      hintEl.textContent = `Suggested total budget: ${fmtMoney(s.suggested_total_budget)} (from ${parts.join(' and ')})`
+        + (s.full_house_ticket_sales ? (s.sell_through_pct ? ` · tickets at ${s.sell_through_pct}% of the house` : ' · tickets assume a full house — set an expected sell-through above') : '');
       const approveInput = document.getElementById('ba-approve-total');
       if (approveInput && !approveInput.value) approveInput.value = s.suggested_total_budget;
     } else if (s.note) {
@@ -3569,9 +3575,29 @@ async function doSendBackBudget(pid) {
 // revenue from the non-ticket lines on the Revenue tab, ticket prices and
 // house size from RoleCall ticketing.
 const TICKET_SOURCES = /^(ticket sales|ticket service fees|square processing fees|ticket checkout donations)/i;
-function otherRevenueFromEntries(entries) {
-  return (entries||[]).filter(r => !r.exclude_from_total && !TICKET_SOURCES.test(r.source||''))
-    .reduce((s, r) => s + Math.max(r.expected||0, r.actual||0), 0);
+function isRisingStarsCategory(c) { c = String(c||'').trim().toLowerCase(); return c === 'rs' || c.indexOf('rising') >= 0; }
+// Non-ticket income to plan with. Concessions uses the higher of the
+// Budget Approval estimate and any concessions lines; enrollment only
+// counts for Rising Stars shows.
+function otherRevenueParts(entries, p) {
+  const rs = isRisingStarsCategory(p && p.category);
+  const parts = {};
+  let concLines = 0;
+  (entries||[]).forEach(r => {
+    if (r.exclude_from_total || TICKET_SOURCES.test(r.source||'')) return;
+    const v = Math.max(r.expected||0, r.actual||0);
+    const src = r.source || '';
+    if (/^concessions/i.test(src)) { concLines += v; return; }
+    if (/enrollment/i.test(src)) { if (rs) parts['enrollment'] = (parts['enrollment']||0) + v; return; }
+    const key = /^concession card fees/i.test(src) ? 'concession card fees' : /program ads/i.test(src) ? 'program ads' : src.replace(/\s*\(RoleCall\)/i,'').toLowerCase();
+    parts[key] = (parts[key]||0) + v;
+  });
+  const conc = Math.max(concLines, (p && p.est_concessions) || 0);
+  if (conc) parts['concessions'] = conc;
+  return parts;
+}
+function otherRevenueFromEntries(entries, p) {
+  return Object.values(otherRevenueParts(entries, p)).reduce((s,v)=>s+v, 0);
 }
 
 async function loadTicketGoal(p, boxId, entries) {
@@ -3585,14 +3611,18 @@ async function loadTicketGoal(p, boxId, entries) {
     const planned = Math.max(t.totalBudget, t.totalSpent + t.pending);
     const paidTypes = (d.ticket_types||[]).filter(x => x.price > 0);
     const typeAvg = paidTypes.length ? paidTypes.reduce((s,x)=>s+x.price,0)/paidTypes.length : 0;
+    const parts = otherRevenueParts(ents, p);
     window._tg = {
-      boxId, d, planned, studio: p.studio_charge || 0, other: otherRevenueFromEntries(ents),
+      boxId, d, p, planned, studio: p.studio_charge || 0, other: otherRevenueFromEntries(ents, p),
+      otherLabel: Object.keys(parts).filter(k => parts[k]).join(', ') || 'none yet',
       includeStudio: false,
       price: Math.round((d.avg_sold_price || typeAvg || 0) * 100) / 100,
       priceSource: d.avg_sold_price ? 'average of tickets sold so far' : (paidTypes.length ? 'average of the ticket prices set up' : ''),
       goal: 0,
     };
     drawTicketGoal();
+    drawSellThrough();
+    drawBudgetReality();
   } catch(e) { box.innerHTML = ''; }
 }
 
@@ -3619,9 +3649,9 @@ function drawTicketGoal() {
     <div class="flex gap-16 flex-wrap mb-12" style="align-items:flex-end">
       <div><label class="form-label">Average ticket price</label>
         <input type="number" class="form-input" style="width:120px" step="0.5" min="0" value="${g.price||''}" placeholder="0.00"
-          oninput="window._tg.price=parseFloat(this.value)||0;drawTicketGoalResult()"></div>
+          oninput="window._tg.price=parseFloat(this.value)||0;drawTicketGoalResult();drawBudgetReality()"></div>
       <label class="text-sm flex flex-center gap-4" style="cursor:pointer;padding-bottom:8px"><input type="checkbox" ${g.includeStudio?'checked':''}
-        onchange="window._tg.includeStudio=this.checked;drawTicketGoal()"> Include studio use (${fmtMoney(g.studio)})</label>
+        onchange="window._tg.includeStudio=this.checked;drawTicketGoal();drawBudgetReality()"> Include studio use (${fmtMoney(g.studio)})</label>
     </div>
     <div class="text-xs text-muted mb-12">
       ${g.priceSource ? `Price is the ${g.priceSource}. ` : (d.linked ? 'No ticket prices set up in RoleCall yet, so enter an average. ' : 'Not linked to RoleCall, so enter an average price. ')}
@@ -3668,7 +3698,139 @@ function drawTicketGoalResult() {
       <span style="color:var(--green)">■</span> sold · <span style="color:var(--amber)">┆</span> break even · <span style="color:var(--teal)">┃</span> goal${cap ? ' · right edge = full house' : ''}
     </div>
     ${cap ? `<div class="text-xs mb-8">If you sell <strong>50%</strong> of the house: ${atPct(.5)} · <strong>75%</strong>: ${atPct(.75)} · <strong>sell out</strong>: ${atPct(1)}</div>` : ''}
-    <div class="text-xs text-muted">Costs ${fmtMoney(c.costs)} (${g.includeStudio ? 'budget incl. studio use' : 'budget, not counting studio use'}) − other revenue ${fmtMoney(g.other)} (concessions, ads, enrollment and other lines, not tickets) = ${fmtMoney(Math.max(0,c.costs-g.other))} for tickets to cover, at ${fmtMoney(c.net)} per ticket after fees.</div>`;
+    <div class="text-xs text-muted">Costs ${fmtMoney(c.costs)} (${g.includeStudio ? 'budget incl. studio use' : 'budget, not counting studio use'}) − other income ${fmtMoney(g.other)} (${escHtmlBB(g.otherLabel)}) = ${fmtMoney(Math.max(0,c.costs-g.other))} for tickets to cover, at ${fmtMoney(c.net)} per ticket after fees.</div>`;
+}
+
+// ── Budget Approval: expected sell-through, reality check, max budget ───────
+function tgFullHouse(d) {
+  if (d.est_ticket_sales) return {amt: d.est_ticket_sales, how: 'licensing request: average price × seats × shows'};
+  const paid = (d.ticket_types||[]).filter(x => x.price > 0);
+  if (d.capacity && paid.length) {
+    const avg = paid.reduce((s,x)=>s+x.price,0) / paid.length;
+    return {amt: Math.round(d.capacity * avg * 100) / 100, how: `${d.capacity.toLocaleString()} seats × ${fmtMoney(avg)} average ticket price in RoleCall`};
+  }
+  return {amt: 0, how: ''};
+}
+function canEditSellThrough(p) {
+  if (p.board_approved) return false;
+  const admin = ['admin','treasurer','president','resident_producer'].includes(currentUser.role);
+  return admin || (p.i_am_producer && (p.budget_approval_status||'draft') !== 'pending_approval');
+}
+
+function drawSellThrough() {
+  const g = window._tg; const el = document.getElementById('ba-sellthrough'); if (!g || !el) return;
+  const d = g.d, st = d.sell_through || {}, fh = tgFullHouse(d), p = g.p;
+  const pct = st.pct;
+  const comps = st.comparables || [];
+  const compText = comps.length
+    ? `Last ${comps.length} finished ${escHtmlBB(st.category)} show${comps.length!==1?'s':''} sold ${comps.map(c => `${escHtmlBB(c.name)} ${c.pct}%`).join(', ')} — average <strong>${st.comparable_avg_pct}%</strong>.`
+    : (st.category ? `No finished ${escHtmlBB(st.category)} shows with RoleCall ticketing to compare yet — enter what you expect.` : 'Set a category on this show to compare with past shows.');
+  const edit = canEditSellThrough(p);
+  el.innerHTML = `<div style="background:var(--bg-subtle,#f8f8f8);border-radius:8px;padding:10px 12px">
+    <div class="text-sm fw-600 mb-4">Estimated ticket sales</div>
+    <div class="text-xs text-muted mb-8">${fh.amt ? `Full house: <strong>${fmtMoney(fh.amt)}</strong> (${fh.how}).` : 'No full-house figure yet — set up performances and ticket prices in RoleCall.'}</div>
+    <div class="flex flex-center gap-8 flex-wrap mb-4">
+      <label class="text-sm">Expected to sell</label>
+      <input type="number" id="ba-sell-pct" class="form-input" style="width:80px;padding:4px 8px" min="1" max="100" step="1"
+        value="${st.source==='set' ? pct : ''}" placeholder="${st.comparable_avg_pct!=null ? st.comparable_avg_pct : '%'}" ${edit?'':'disabled'}
+        oninput="previewSellThrough()">
+      <span class="text-sm">% of the house</span>
+      ${edit ? `<button class="btn btn-outline btn-sm" onclick="saveSellThrough(${p.id})">Save</button>` : ''}
+      ${edit && st.source==='set' && st.comparable_avg_pct!=null ? `<a href="#" class="text-xs" onclick="event.preventDefault();document.getElementById('ba-sell-pct').value='';saveSellThrough(${p.id})">use past average</a>` : ''}
+    </div>
+    <div class="text-xs text-muted mb-4">${compText}${st.source==='comparable' ? ' Using the average until you set your own.' : ''}</div>
+    <div class="text-sm" id="ba-sell-result"></div>
+    <div class="text-xs text-muted mt-4">This is the ticket figure the suggested total budget uses. <a href="#" onclick="event.preventDefault();document.getElementById('tg-box-ba').scrollIntoView({behavior:'smooth'})">How many tickets do we need?</a></div>
+  </div>`;
+  previewSellThrough();
+}
+function currentSellPct() {
+  const g = window._tg; if (!g) return null;
+  const inp = document.getElementById('ba-sell-pct');
+  const v = inp ? parseFloat(inp.value) : NaN;
+  if (v > 0) return Math.min(100, v);
+  const st = g.d.sell_through || {};
+  return st.pct != null ? st.pct : null;
+}
+function previewSellThrough() {
+  const g = window._tg; const el = document.getElementById('ba-sell-result'); if (!g || !el) return;
+  const fh = tgFullHouse(g.d), pct = currentSellPct();
+  el.innerHTML = fh.amt
+    ? (pct ? `Expected ticket sales: <strong>${fmtMoney(fh.amt * pct / 100)}</strong> at ${pct}%${g.d.capacity ? ` (about ${Math.round(g.d.capacity*pct/100).toLocaleString()} paid tickets)` : ''}`
+           : `<span style="color:#b45309">No sell-through set, so the suggested budget assumes a full house (${fmtMoney(fh.amt)}).</span>`)
+    : '';
+  drawBudgetReality();
+}
+async function saveSellThrough(pid) {
+  const inp = document.getElementById('ba-sell-pct');
+  const v = inp.value.trim();
+  try {
+    const r = await api('PUT', `/productions/${pid}/expected-sell-through`, {pct: v === '' ? null : parseFloat(v)});
+    const st = window._tg.d.sell_through;
+    if (r.pct == null) { st.pct = st.comparable_avg_pct; st.source = st.comparable_avg_pct != null ? 'comparable' : 'none'; }
+    else { st.pct = r.pct; st.source = 'set'; }
+    toast('Expected sell-through saved', 'success');
+    drawSellThrough();
+    const hint = document.getElementById('ba-total-hint');
+    if (hint) loadSuggestedTotalBudgetHint(pid);
+  } catch(e) { toast(e.message, 'error'); }
+}
+
+function drawBudgetReality() {
+  const g = window._tg; const el = document.getElementById('ba-reality'); if (!g || !el) return;
+  const d = g.d;
+  const inp = document.getElementById('ba-approve-total');
+  const sug = window._baSuggested && window._baSuggested.suggested_total_budget;
+  const total = (inp && parseFloat(inp.value)) || g.p.total_budget || sug || 0;
+  const net = g.price * (1 - (d.fee_rate || 0));
+  if (!(net > 0) || !d.capacity) {
+    el.innerHTML = `<div class="text-xs text-muted mt-8">${!(net>0) ? 'Set up ticket prices in RoleCall' : 'Set up performances with seats in RoleCall'} to check this budget against ticket sales.</div>`;
+    return;
+  }
+  if (!total) { el.innerHTML = ''; return; }
+  const studioOff = g.includeStudio ? 0 : g.studio;
+  const costs = total - studioOff;
+  const need = Math.max(0, Math.ceil((costs - g.other) / net));
+  const needPct = need / d.capacity * 100;
+  const exp = currentSellPct();
+  let color = 'var(--ink2)', verdict = '';
+  if (exp) {
+    const left = d.capacity * exp / 100 * net + g.other - costs;
+    if (needPct > exp) { color = 'var(--red)'; verdict = `That's more than the ${exp}% you expect to sell — at ${exp}% you'd be about <strong>${fmtMoney(-left)} short</strong>.`; }
+    else if (needPct > exp - 10) { color = '#b45309'; verdict = `Close to the ${exp}% you expect to sell — only about <strong>${fmtMoney(left)}</strong> to spare at ${exp}%.`; }
+    else { color = 'var(--green)'; verdict = `Comfortably under the ${exp}% you expect to sell — about <strong>${fmtMoney(left)}</strong> to spare at ${exp}%.`; }
+  } else if (needPct > 100) { color = 'var(--red)'; verdict = 'More tickets than the house holds.'; }
+  const bePct = Math.round(needPct);
+  const defPct = exp || 70;
+  const keep = document.getElementById('bar-pct');
+  const pctVal = keep ? keep.value : defPct, cushVal = document.getElementById('bar-cush') ? document.getElementById('bar-cush').value : 0;
+  el.innerHTML = `<div class="mt-12" style="border-left:3px solid ${color};padding:6px 10px;background:var(--bg-subtle,#f8f8f8);border-radius:0 6px 6px 0">
+      <div class="text-sm">At a <strong>${fmtMoney(total)}</strong> budget you need <strong>${need.toLocaleString()}</strong> paid tickets to break even — <strong style="color:${color}">${bePct}% of the house</strong>.</div>
+      ${verdict ? `<div class="text-xs mt-4">${verdict}</div>` : ''}
+      <div class="text-xs text-muted mt-4">${g.includeStudio ? 'Counts studio use as a cost.' : 'Cash only (studio use not counted).'} Other income ${fmtMoney(g.other)} (${escHtmlBB(g.otherLabel)}), ${fmtMoney(net)} per ticket after fees.</div>
+    </div>
+    <div class="mt-8 text-sm flex flex-center gap-6 flex-wrap">
+      <span>Most we can budget if we sell</span>
+      <input type="number" id="bar-pct" class="form-input" style="width:70px;padding:3px 6px" min="1" max="100" value="${pctVal}" oninput="drawMaxBudget()">
+      <span>% and keep</span>
+      <input type="number" id="bar-cush" class="form-input" style="width:100px;padding:3px 6px" min="0" step="100" value="${cushVal}" oninput="drawMaxBudget()">
+      <span>to spare:</span> <strong id="bar-max"></strong>
+      ${inp ? `<button class="btn btn-outline btn-sm" onclick="useMaxBudget()">Use this</button>` : ''}
+    </div>`;
+  drawMaxBudget();
+}
+function maxBudgetValue() {
+  const g = window._tg; if (!g) return 0;
+  const pct = parseFloat((document.getElementById('bar-pct')||{}).value) || 0;
+  const cush = parseFloat((document.getElementById('bar-cush')||{}).value) || 0;
+  const net = g.price * (1 - (g.d.fee_rate || 0));
+  const studioOff = g.includeStudio ? 0 : g.studio;
+  return Math.max(0, Math.floor((g.d.capacity * Math.min(100,pct) / 100 * net + g.other - cush + studioOff) / 50) * 50);
+}
+function drawMaxBudget() { const el = document.getElementById('bar-max'); if (el) el.textContent = fmtMoney(maxBudgetValue()); }
+function useMaxBudget() {
+  const inp = document.getElementById('ba-approve-total'); if (!inp) return;
+  inp.value = maxBudgetValue(); drawBudgetReality();
 }
 
 function studioEventsHtml(d) {
@@ -4075,7 +4237,7 @@ async function renderRevenueTab() {
       </div></div>` : forecast && forecast.note ? `<div class="card mb-16"><div class="card-body"><div class="text-xs text-muted">${forecast.note}</div></div></div>` : ''}
 
       ${canManage ? `<div class="flex mb-12" style="gap:8px">
-        ${['admin','treasurer','president'].includes(currentUser.role)
+        ${['admin','treasurer','president'].includes(currentUser.role) && (isRisingStarsCategory(p.category) || p.rolecall_linked)
           ? `<button class="btn btn-outline btn-sm" onclick="showRoleCallLinkModal(${p.id})">${p.rolecall_linked?'Rising Stars linked':'Link Rising Stars (RoleCall)'}</button>`
           : ''}
         ${entries.some(r => r.rolecall_live) ? `<button class="btn btn-outline btn-sm" title="Pull the latest numbers from RoleCall now" onclick="window._rcRefresh=true;switchProdTab('revenue')">Refresh from RoleCall</button>` : ''}
